@@ -23,6 +23,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/open-bazaar/test-bazaar-plugin/pkg/bcnacceptance"
 )
 
 const (
@@ -317,6 +319,7 @@ func TestLiveLarkE2E(t *testing.T) {
 		t.Skip("live Lark E2E secrets/vars not configured")
 	}
 
+	skip := bcnacceptance.ParseCSVSet(os.Getenv("BCN_SKIP_SCENARIOS"))
 	bcnBin := resolveBCNBin(t)
 	artDir := artifactDir(t, "lark")
 	tmp := t.TempDir()
@@ -326,7 +329,7 @@ func TestLiveLarkE2E(t *testing.T) {
 	larkZip := filepath.Join(tmp, "channel-lark.zip")
 	harnessZip := filepath.Join(tmp, "harness-e2e-echo.zip")
 	packagePluginDir(t, "..", larkZip)
-	packagePluginDir(t, filepath.Join("fixtures", "harness"), harnessZip)
+	packageFixtureHarness(t, harnessZip)
 
 	installPluginZip(t, bcnBin, homeDir, larkZip)
 	installPluginZip(t, bcnBin, homeDir, harnessZip)
@@ -341,7 +344,7 @@ func TestLiveLarkE2E(t *testing.T) {
 	var activeNode *runningBCN
 	t.Cleanup(func() {
 		if activeNode != nil {
-			activeNode.dumpEventsToFile(filepath.Join(artDir, "audit.jsonl"))
+			activeNode.DumpEventsToFile(filepath.Join(artDir, "audit.jsonl"))
 			_ = activeNode.Stop()
 		}
 	})
@@ -391,7 +394,7 @@ func TestLiveLarkE2E(t *testing.T) {
 	activeNode = startBCNNode(t, bcnBin, homeDir, nil, filepath.Join(artDir, "node-inline.log"))
 
 	// 1. Verify connected event + identity.
-	connected, err := activeNode.waitEvent(60*time.Second, 0, func(ev auditEvent) bool {
+	connected, err := activeNode.WaitEvent(60*time.Second, 0, func(ev auditEvent) bool {
 		return ev.Type == "channel.connected" && ev.PluginID == "channel-lark"
 	})
 	if err != nil {
@@ -412,7 +415,7 @@ func TestLiveLarkE2E(t *testing.T) {
 	var lastRevs []reviewConversation
 	revDeadline := time.Now().Add(liveWaitTimeout)
 	for time.Now().Before(revDeadline) {
-		revs, _ := activeNode.listPendingReviews(agentID)
+		revs, _ := activeNode.ListPendingReviews(agentID)
 		lastRevs = revs
 		for _, r := range revs {
 			if r.ProviderTarget == "group:"+chatID || r.Target == "group:"+chatID {
@@ -426,7 +429,7 @@ func TestLiveLarkE2E(t *testing.T) {
 		time.Sleep(500 * time.Millisecond)
 	}
 	if reviewConv.ID == "" {
-		evs, _ := activeNode.eventsSince(0)
+		evs, _ := activeNode.EventsSince(0)
 		t.Fatalf("timed out waiting for pending Lark review for group:%s (pending=%+v, events=%d)", chatID, lastRevs, len(evs))
 	}
 	runBCN(t, bcnBin, homeDir, nil, "agent", "review", "approve", reviewConv.ID)
@@ -550,7 +553,7 @@ func TestLiveLarkE2E(t *testing.T) {
 	waitPosted(threadID, answers(tMarker+" reply"))
 
 	// 9. Linux socket-drop WebSocket reconnect recovery (mirrors 0.3 CI ss -K check).
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" && !skip["reconnect"] {
 		if waitRem := 60*time.Second - time.Since(firstConnectedAt); waitRem > 0 {
 			time.Sleep(waitRem)
 		}
@@ -564,7 +567,7 @@ func TestLiveLarkE2E(t *testing.T) {
 				}
 			}
 			if len(endpoints) > 0 {
-				evsBefore, _ := activeNode.eventsSince(0)
+				evsBefore, _ := activeNode.EventsSince(0)
 				var lastSeq int64
 				if len(evsBefore) > 0 {
 					lastSeq = evsBefore[len(evsBefore)-1].Seq
@@ -576,7 +579,7 @@ func TestLiveLarkE2E(t *testing.T) {
 					}
 				}
 				if droppedAny {
-					if _, err := activeNode.waitEvent(liveWaitTimeout, lastSeq, func(ev auditEvent) bool {
+					if _, err := activeNode.WaitEvent(liveWaitTimeout, lastSeq, func(ev auditEvent) bool {
 						return ev.Type == "channel.connected" && ev.PluginID == "channel-lark"
 					}); err != nil {
 						t.Fatalf("Lark WS did not reconnect after socket drop: %v", err)
@@ -596,7 +599,7 @@ func TestLiveLarkE2E(t *testing.T) {
 	}
 
 	// 10. Restart with appSecretEnv (no inline appSecret) + zero secret leak check.
-	activeNode.dumpEventsToFile(filepath.Join(artDir, "audit-inline.jsonl"))
+	activeNode.DumpEventsToFile(filepath.Join(artDir, "audit-inline.jsonl"))
 	_ = activeNode.Stop()
 	if strings.Contains(activeNode.LogText(), testedSecret) {
 		t.Fatalf("Lark appSecret leaked into node-inline.log")
@@ -607,7 +610,7 @@ func TestLiveLarkE2E(t *testing.T) {
 	activeNode = startBCNNode(t, bcnBin, homeDir, map[string]string{
 		"LARK_TEST_APP_SECRET": testedSecret,
 	}, filepath.Join(artDir, "node-env.log"))
-	if _, err := activeNode.waitEvent(60*time.Second, 0, func(ev auditEvent) bool {
+	if _, err := activeNode.WaitEvent(60*time.Second, 0, func(ev auditEvent) bool {
 		return ev.Type == "channel.connected" && ev.PluginID == "channel-lark"
 	}); err != nil {
 		t.Fatalf("wait channel.connected after appSecretEnv restart: %v", err)
