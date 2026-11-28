@@ -1,0 +1,59 @@
+id = "channel-lark"
+name = "Lark / Feishu"
+description = "Official Lark / Feishu WebSocket + OpenAPI channel plugin for Bazaar Compute Node"
+kind = "channel"
+version = "0.4.0-rc.1"
+api_version = 1
+min_host_version = "0.4.0-rc.1"
+license = "Apache-2.0"
+main = "index.lua"
+capabilities = [
+  "typing",
+  "interactive_prompt",
+  "dm_resolve",
+  "conversation_key",
+]
+
+[permissions]
+network = [
+  "open.feishu.cn",
+  "*.feishu.cn",
+  "open.larksuite.com",
+  "*.larksuite.com",
+]
+attachments = true
+env = true
+
+[config_schema]
+type = "object"
+additional_properties = false
+required = ["appId"]
+
+[config_schema.properties.appId]
+type = "string"
+title = "App ID"
+description = "Lark / Feishu application App ID (cli_...)"
+
+[config_schema.properties.appSecret]
+type = "string"
+title = "App Secret"
+description = "Lark / Feishu application App Secret"
+write_only = true
+
+[config_schema.properties.appSecretEnv]
+type = "string"
+title = "App Secret Env Var"
+description = "Optional environment variable name containing the Lark / Feishu App Secret"
+
+[config_schema.properties.region]
+type = "string"
+title = "Region"
+description = "Lark / Feishu region preset: feishu (https://open.feishu.cn) or lark (https://open.larksuite.com)"
+enum = ["feishu", "lark"]
+default = "feishu"
+
+[config_schema.properties.domain]
+type = "string"
+title = "API Base URL"
+description = "API base URL override: https://open.feishu.cn (Feishu) or https://open.larksuite.com (Lark)"
+default = "https://open.feishu.cn"

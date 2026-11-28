@@ -1357,17 +1357,12 @@ local function buildInboundEvent(msg, opts)
   if opts.forceMentionsAgent ~= nil then
     mentionsAgent = opts.forceMentionsAgent and true or false
   elseif opts.kind == "dm" then
-    mentionsAgent = true
+    mentionsAgent = false
   else
-    mentionsAgent = (projected.mentionedBot and true or false) or (opts.replyToBot == true)
-    if not mentionsAgent and botIdentity then
-      for _, m in pairs(mentions) do
-        if m.openId == botIdentity.id or ((not m.openId or m.openId == "") and m.displayName == botIdentity.name) then
-          mentionsAgent = true
-          break
-        end
-      end
-    end
+    -- 0.3 parity (contrib-lark/channel.py:610): every non-quoted Lark group/thread
+    -- event delivered to the bot sets mentions_agent = true so approved groups
+    -- follow and wake reliably even when a message omits an explicit @mention.
+    mentionsAgent = true
   end
 
   local occurredAtMs = providerTimeMs(msg.create_time)
