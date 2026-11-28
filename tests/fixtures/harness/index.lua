@@ -88,6 +88,8 @@ local function processInbox(sess)
 
   local quoted = {}
   local messages = {}
+  local lastQuoteId = nil
+  local lastMsg = nil
 
   for rawLine in (inbox .. "\n"):gmatch("(.-)\r?\n") do
     if rawLine ~= "" then
@@ -95,19 +97,29 @@ local function processInbox(sess)
       if refId then
         local _, body = parseSender(refRest)
         quoted[refId] = stripAttachmentSuffix(body)
+        lastQuoteId = refId
+        lastMsg = nil
       else
         local target, msgId, meta, rest = rawLine:match("^%[target=(.-) msg=([0-9a-f%-]+) ([^%]]*)%] (.*)$")
         if target and msgId then
           local handle, body = parseSender(rest)
           local replyTo = meta:match("reply_to=([0-9a-f%-]+)")
           quoted[msgId] = stripAttachmentSuffix(body)
-          messages[#messages + 1] = {
+          local entry = {
             target = target,
             id = msgId,
             handle = handle,
             body = body,
             replyTo = replyTo,
           }
+          messages[#messages + 1] = entry
+          lastMsg = entry
+          lastQuoteId = nil
+        elseif lastMsg then
+          lastMsg.body = lastMsg.body .. "\n" .. rawLine
+          quoted[lastMsg.id] = stripAttachmentSuffix(lastMsg.body)
+        elseif lastQuoteId then
+          quoted[lastQuoteId] = stripAttachmentSuffix(quoted[lastQuoteId] .. "\n" .. rawLine)
         end
       end
     end
