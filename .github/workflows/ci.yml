@@ -37,7 +37,7 @@ jobs:
           cache: false
       - name: Install bcn
         env:
-          GONOSUMDB: github.com/yuchanns/bazaar-compute-node
+          GOPRIVATE: github.com/yuchanns/bazaar-compute-node
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
           GOBIN="$RUNNER_TEMP/bin" go install -ldflags "-X main.HostVersion=0.4.0-rc.1" github.com/yuchanns/bazaar-compute-node/cmd/bcn@0.4
@@ -68,7 +68,7 @@ jobs:
           cache: false
       - name: Install bcn
         env:
-          GONOSUMDB: github.com/yuchanns/bazaar-compute-node
+          GOPRIVATE: github.com/yuchanns/bazaar-compute-node
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
           GOBIN="$RUNNER_TEMP/bin" go install -ldflags "-X main.HostVersion=0.4.0-rc.1" github.com/yuchanns/bazaar-compute-node/cmd/bcn@0.4
