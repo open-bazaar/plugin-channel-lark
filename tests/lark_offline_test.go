@@ -48,7 +48,7 @@ func TestOfflineMockLarkAuthAndWSSValidation(t *testing.T) {
 	larkZip := filepath.Join(tmp, "channel-lark.zip")
 	harnessZip := filepath.Join(tmp, "harness-e2e-echo.zip")
 	packagePluginDir(t, "..", larkZip)
-	packagePluginDir(t, filepath.Join("fixtures", "harness"), harnessZip)
+	packageFixtureHarness(t, harnessZip)
 
 	installPluginZip(t, bcnBin, homeDir, larkZip)
 	installPluginZip(t, bcnBin, homeDir, harnessZip)
