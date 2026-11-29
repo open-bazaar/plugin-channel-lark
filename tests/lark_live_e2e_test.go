@@ -556,8 +556,14 @@ func TestLiveLarkE2E(t *testing.T) {
 		t.Fatalf("reply_in_thread did not return thread_id: %+v", threadAsked)
 	}
 	threadTarget := fmt.Sprintf("group:%s:thread:%s", chatID, threadID)
+	if _, err := activeNode.WaitEvent(liveWaitTimeout, beforeThreadSeq, func(ev auditEvent) bool {
+		return ev.Type == "channel.received" && fmt.Sprint(ev.Payload["target"]) == threadTarget
+	}); err != nil {
+		t.Fatalf("wait channel.received for new thread %s: %v", threadTarget, err)
+	}
 	persistedThread, err := activeNode.WaitEvent(liveWaitTimeout, beforeThreadSeq, func(ev auditEvent) bool {
-		return ev.Type == "channel.inbound.persisted" && strings.Contains(fmt.Sprint(ev.Payload["target"]), threadID)
+		convID := fmt.Sprint(ev.Payload["conversationId"])
+		return ev.Type == "channel.inbound.persisted" && convID != "" && convID != reviewConv.ID
 	})
 	if err != nil {
 		t.Fatalf("wait channel.inbound.persisted for new thread %s: %v", threadTarget, err)
