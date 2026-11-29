@@ -23,8 +23,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/open-bazaar/test-bazaar-plugin/pkg/bcnacceptance"
 )
 
 const (
@@ -319,12 +317,12 @@ func TestLiveLarkE2E(t *testing.T) {
 		t.Skip("live Lark E2E secrets/vars not configured")
 	}
 
-	skip := bcnacceptance.ParseCSVSet(os.Getenv("BCN_SKIP_SCENARIOS"))
 	bcnBin := resolveBCNBin(t)
 	artDir := artifactDir(t, "lark")
 	tmp := t.TempDir()
 	homeDir := filepath.Join(tmp, "home")
 	const agentID = "lark-test"
+	const expectedConn = "channel-lark-1"
 
 	larkZip := filepath.Join(tmp, "channel-lark.zip")
 	harnessZip := filepath.Join(tmp, "harness-e2e-echo.zip")
@@ -333,9 +331,6 @@ func TestLiveLarkE2E(t *testing.T) {
 
 	installPluginZip(t, bcnBin, homeDir, larkZip)
 	installPluginZip(t, bcnBin, homeDir, harnessZip)
-	patchReceiptOverrides(t, homeDir, "harness-e2e-echo", receiptOverrides{
-		ExecOverrides: map[string]string{"bcn": bcnBin},
-	})
 	expectedAttachment := copyFixtureAttachment(t, homeDir, agentID)
 
 	driver := newLarkApp(driverID, driverSecret)
@@ -390,10 +385,19 @@ func TestLiveLarkE2E(t *testing.T) {
 	}
 
 	// Start with inline appSecret.
-	writeLarkConfig(t, homeDir, agentID, testedID, testedSecret, "", "")
+	writeLarkConfig(t, homeDir, agentID, testedID, testedSecret, "")
 	activeNode = startBCNNode(t, bcnBin, homeDir, nil, filepath.Join(artDir, "node-inline.log"))
 
-	// 1. Verify connected event + identity.
+	// 1. Verify connected event + identity + connection slot context (0.3 F146 parity).
+	connAudit, err := activeNode.WaitEvent(60*time.Second, 0, func(ev auditEvent) bool {
+		return ev.Type == "channel.connection.connected" && ev.PluginID == "channel-lark"
+	})
+	if err != nil {
+		t.Fatalf("wait channel.connection.connected: %v\nlog:\n%s", err, activeNode.LogText())
+	}
+	if fmt.Sprint(connAudit.Context["connection"]) != expectedConn {
+		t.Fatalf("expected channel.connection.connected context.connection=%q, got %+v", expectedConn, connAudit.Context)
+	}
 	connected, err := activeNode.WaitEvent(60*time.Second, 0, func(ev auditEvent) bool {
 		return ev.Type == "channel.connected" && ev.PluginID == "channel-lark"
 	})
@@ -536,7 +540,8 @@ func TestLiveLarkE2E(t *testing.T) {
 		t.Fatalf("echoed PNG bytes mismatch")
 	}
 
-	// 8. Thread reply + parent approval inheritance.
+	// 8. Thread reply + parent approval inheritance (verify persisted reviewStatus == "approved").
+	beforeThreadSeq := activeNode.LastEventSeq()
 	tMarker := randomMarker(t)
 	rootMsg, err := driver.send(ctx, chatID, "text", map[string]string{"text": tMarker + " root"})
 	if err != nil {
@@ -550,51 +555,77 @@ func TestLiveLarkE2E(t *testing.T) {
 	if threadID == "" {
 		t.Fatalf("reply_in_thread did not return thread_id: %+v", threadAsked)
 	}
+	threadTarget := fmt.Sprintf("group:%s:thread:%s", chatID, threadID)
+	persistedThread, err := activeNode.WaitEvent(liveWaitTimeout, beforeThreadSeq, func(ev auditEvent) bool {
+		return ev.Type == "channel.inbound.persisted" && strings.Contains(fmt.Sprint(ev.Payload["target"]), threadID)
+	})
+	if err != nil {
+		t.Fatalf("wait channel.inbound.persisted for new thread %s: %v", threadTarget, err)
+	}
+	if fmt.Sprint(persistedThread.Payload["reviewStatus"]) != "approved" {
+		t.Fatalf("expected new thread under approved parent group to inherit reviewStatus=approved, got %+v", persistedThread.Payload)
+	}
 	waitPosted(threadID, answers(tMarker+" reply"))
 
-	// 9. Linux socket-drop WebSocket reconnect recovery (mirrors 0.3 CI ss -K check).
-	if runtime.GOOS == "linux" && !skip["reconnect"] {
+	// 9. Linux socket-drop WebSocket reconnect recovery (mirrors 0.3 CI ss -K check, zero silent skip).
+	if runtime.GOOS == "linux" {
 		if waitRem := 60*time.Second - time.Since(firstConnectedAt); waitRem > 0 {
 			time.Sleep(waitRem)
 		}
-		if ssOut, ssErr := exec.Command("ss", "-Hntp").Output(); ssErr == nil {
-			pidTag := fmt.Sprintf("pid=%d,", activeNode.PID())
-			var endpoints [][2]string
-			for _, line := range strings.Split(string(ssOut), "\n") {
-				fields := strings.Fields(line)
-				if len(fields) >= 5 && strings.Contains(line, pidTag) && strings.HasSuffix(fields[4], ":443") {
-					endpoints = append(endpoints, [2]string{fields[3], fields[4]})
-				}
+		ssOut, ssErr := exec.Command("ss", "-Hntp").Output()
+		if ssErr != nil {
+			t.Fatalf("ss -Hntp failed during reconnect check: %v", ssErr)
+		}
+		pidTag := fmt.Sprintf("pid=%d,", activeNode.PID())
+		var endpoints [][2]string
+		for _, line := range strings.Split(string(ssOut), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 5 && strings.Contains(line, pidTag) && strings.HasSuffix(fields[4], ":443") {
+				endpoints = append(endpoints, [2]string{fields[3], fields[4]})
 			}
-			if len(endpoints) > 0 {
-				evsBefore, _ := activeNode.EventsSince(0)
-				var lastSeq int64
-				if len(evsBefore) > 0 {
-					lastSeq = evsBefore[len(evsBefore)-1].Seq
-				}
-				droppedAny := false
-				for _, ep := range endpoints {
-					if err := exec.Command("sudo", "-n", "ss", "-K", "src", ep[0], "dst", ep[1]).Run(); err == nil {
-						droppedAny = true
-					}
-				}
-				if droppedAny {
-					if _, err := activeNode.WaitEvent(liveWaitTimeout, lastSeq, func(ev auditEvent) bool {
-						return ev.Type == "channel.connected" && ev.PluginID == "channel-lark"
-					}); err != nil {
-						t.Fatalf("Lark WS did not reconnect after socket drop: %v", err)
-					}
-					recMarker := randomMarker(t)
-					recAsked, err := driver.send(ctx, chatID, "text", map[string]string{"text": recMarker + " reply"})
-					if err != nil {
-						t.Fatalf("post-reconnect send: %v", err)
-					}
-					recAns := waitPosted("", answers(recMarker+" reply"))
-					if fmt.Sprint(recAns["parent_id"]) != fmt.Sprint(recAsked["message_id"]) {
-						t.Fatalf("post-reconnect reply parent mismatch")
-					}
-				}
+		}
+		if len(endpoints) == 0 {
+			t.Fatalf("no active :443 sockets found for bcn pid=%d in ss output:\n%s", activeNode.PID(), string(ssOut))
+		}
+		lastSeq := activeNode.LastEventSeq()
+		droppedAny := false
+		for _, ep := range endpoints {
+			if err := exec.Command("sudo", "-n", "ss", "-K", "src", ep[0], "dst", ep[1]).Run(); err == nil {
+				droppedAny = true
 			}
+		}
+		if !droppedAny {
+			t.Fatalf("sudo -n ss -K failed for all %d Lark sockets", len(endpoints))
+		}
+		failedEv, err := activeNode.WaitEvent(liveWaitTimeout, lastSeq, func(ev auditEvent) bool {
+			return ev.Type == "channel.connection.failed" && ev.PluginID == "channel-lark"
+		})
+		if err != nil {
+			t.Fatalf("expected channel.connection.failed after socket drop: %v", err)
+		}
+		if fmt.Sprint(failedEv.Context["connection"]) != expectedConn {
+			t.Fatalf("expected channel.connection.failed context.connection=%q, got %+v", expectedConn, failedEv.Context)
+		}
+		if failedEv.Payload["retry_in_ms"] == nil {
+			t.Fatalf("expected channel.connection.failed retry_in_ms != nil, got %+v", failedEv.Payload)
+		}
+		reconnected, err := activeNode.WaitEvent(liveWaitTimeout, failedEv.Seq, func(ev auditEvent) bool {
+			return ev.Type == "channel.connection.connected" && ev.PluginID == "channel-lark"
+		})
+		if err != nil {
+			t.Fatalf("Lark WS did not reconnect after socket drop: %v", err)
+		}
+		if fmt.Sprint(reconnected.Context["connection"]) != expectedConn {
+			t.Fatalf("expected reconnected context.connection=%q, got %+v", expectedConn, reconnected.Context)
+		}
+		recMarker := randomMarker(t)
+		recAsked, err := driver.send(ctx, chatID, "text", map[string]string{"text": recMarker + " reply"})
+		if err != nil {
+			t.Fatalf("post-reconnect send: %v", err)
+		}
+		recAns := waitPosted("", answers(recMarker+" reply"))
+		if fmt.Sprint(recAns["parent_id"]) != fmt.Sprint(recAsked["message_id"]) {
+			t.Fatalf("post-reconnect reply parent mismatch")
 		}
 	}
 
@@ -606,7 +637,7 @@ func TestLiveLarkE2E(t *testing.T) {
 	}
 	activeNode = nil
 
-	writeLarkConfig(t, homeDir, agentID, testedID, "", "LARK_TEST_APP_SECRET", "")
+	writeLarkConfig(t, homeDir, agentID, testedID, "", "LARK_TEST_APP_SECRET")
 	activeNode = startBCNNode(t, bcnBin, homeDir, map[string]string{
 		"LARK_TEST_APP_SECRET": testedSecret,
 	}, filepath.Join(artDir, "node-env.log"))

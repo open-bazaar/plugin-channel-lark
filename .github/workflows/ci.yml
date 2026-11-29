@@ -31,11 +31,10 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Run Offline Plugin Checks
-        uses: open-bazaar/test-bazaar-plugin/offline@v0
+      - name: Run Plugin Manifest & Package Checks
+        uses: open-bazaar/test-bazaar-plugin/offline@fix/0.4-parity
         with:
-          extra-test-dir: tests
-          extra-test-run: TestOffline
+          bcn-ref: fix/harness-bcc-exec-override
 
   e2e:
     name: E2E (Lark)
@@ -51,7 +50,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Run Shared Channel Acceptance (Lark)
-        uses: open-bazaar/test-bazaar-plugin/channel@v0
+        uses: open-bazaar/test-bazaar-plugin/channel@fix/0.4-parity
         env:
           LARK_TEST_APP_ID: ${{ vars.LARK_TEST_APP_ID }}
           LARK_TEST_APP_SECRET: ${{ secrets.LARK_TEST_APP_SECRET }}
@@ -59,6 +58,7 @@ jobs:
           LARK_DRIVER_APP_SECRET: ${{ secrets.LARK_DRIVER_APP_SECRET }}
           LARK_TEST_CHAT_ID: ${{ vars.LARK_TEST_CHAT_ID }}
         with:
+          bcn-ref: fix/harness-bcc-exec-override
           driver-go-dir: tests
           driver-go-run: TestLiveLarkE2E
           artifacts-dir: ${{ github.workspace }}/.artifacts/e2e

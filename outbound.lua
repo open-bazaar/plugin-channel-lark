@@ -396,11 +396,15 @@ local function classifyAttachment(filename)
   return { msgType = "file", fileType = docType, maxBytes = MAX_FILE_BYTES }
 end
 
-local function validateAttachmentMeta(attId, meta)
+local function validateAttachmentMeta(attId, meta, expected)
   if type(meta) ~= "table" then
     error("lark: missing metadata for attachment " .. tostring(attId), 0)
   end
+  local exp = type(expected) == "table" and expected or nil
   local rawName = type(meta.filename) == "string" and meta.filename or ""
+  if trim(rawName) == "" and exp and type(exp.filename) == "string" then
+    rawName = exp.filename
+  end
   local filename = trim(rawName)
   if filename == "" then
     filename = "file"
@@ -420,7 +424,26 @@ local function validateAttachmentMeta(attId, meta)
       0
     )
   end
+  -- 0.3 parity (F19 / outbound.py:115-126): verify staged size and SHA-256 digest against host preflight metadata.
+  if exp then
+    if exp.sizeBytes ~= nil then
+      local expectedSize = tonumber(exp.sizeBytes)
+      if expectedSize ~= nil and expectedSize == expectedSize and expectedSize >= 0 and size ~= expectedSize then
+        error("lark: attachment size changed: " .. filename, 0)
+      end
+    end
+    if type(exp.sha256) == "string" and trim(exp.sha256) ~= "" then
+      local expectedDigest = string.lower(trim(exp.sha256))
+      local actualDigest = type(meta.sha256) == "string" and string.lower(trim(meta.sha256)) or ""
+      if actualDigest == "" or actualDigest ~= expectedDigest then
+        error("lark: attachment digest mismatch: " .. filename, 0)
+      end
+    end
+  end
   local ct = type(meta.contentType) == "string" and trim(meta.contentType) or ""
+  if ct == "" and exp and type(exp.contentType) == "string" then
+    ct = trim(exp.contentType)
+  end
   if ct == "" then
     ct = guessMimeType(filename)
   end
@@ -429,6 +452,7 @@ local function validateAttachmentMeta(attId, meta)
     filename = filename,
     contentType = ct,
     size = size,
+    sha256 = type(meta.sha256) == "string" and meta.sha256 or "",
     msgType = classified.msgType,
     fileType = classified.fileType,
   }
@@ -515,6 +539,69 @@ local function isAmbiguousDeliveryError(err)
   return false
 end
 
+-- 0.3 parity (outbound.py:144-168, F30/F128):
+-- Classify Lark errors for idempotent sends (Lark deduplicates on uuid for 1h) and media uploads.
+-- Transport errors, timeouts, 429/99991400, providerCode==0/nil, and HTTP >= 500 are retryable;
+-- auth and non-5xx API rejections are non-retryable (not_sent); unknown unclassified errors
+-- after send begins remain strictly ambiguous ("unknown").
+local function classifyChannelError(err)
+  if isLarkTransportError(err) then
+    if err.errorKind == "TimeoutError" then
+      return {
+        errorKind = "timeout",
+        retryable = true,
+        retryAfterMs = 0,
+        ambiguous = false,
+      }
+    end
+    return {
+      errorKind = "connection",
+      retryable = true,
+      retryAfterMs = 0,
+      ambiguous = false,
+    }
+  end
+  if isLarkApiError(err) then
+    local retryAfterMs = (type(err.retryAfterMs) == "number" and err.retryAfterMs > 0) and err.retryAfterMs or 0
+    if isFatalAuthError(err) then
+      return {
+        errorKind = "authentication",
+        retryable = false,
+        retryAfterMs = 0,
+        ambiguous = false,
+      }
+    end
+    if isRateLimitError(err) then
+      return {
+        errorKind = "rate_limit",
+        retryable = true,
+        retryAfterMs = retryAfterMs,
+        ambiguous = false,
+      }
+    end
+    if err.providerCode == 0 or err.providerCode == nil or (err.httpStatus or 0) >= 500 then
+      return {
+        errorKind = "provider_error",
+        retryable = true,
+        retryAfterMs = retryAfterMs,
+        ambiguous = false,
+      }
+    end
+    return {
+      errorKind = "rejected",
+      retryable = false,
+      retryAfterMs = 0,
+      ambiguous = false,
+    }
+  end
+  return {
+    errorKind = "unknown",
+    retryable = false,
+    retryAfterMs = 0,
+    ambiguous = true,
+  }
+end
+
 return {
   MAX_MARKDOWN_CODEPOINTS = MAX_MARKDOWN_CODEPOINTS,
   MAX_FILENAME_BYTES = MAX_FILENAME_BYTES,
@@ -541,4 +628,5 @@ return {
   isRateLimitError = isRateLimitError,
   isTokenInvalidError = isTokenInvalidError,
   isAmbiguousDeliveryError = isAmbiguousDeliveryError,
+  classifyChannelError = classifyChannelError,
 }

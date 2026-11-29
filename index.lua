@@ -11,10 +11,13 @@ local crypto = require("bazaar.crypto")
 local log = require("bazaar.log")
 local secrets = require("bazaar.secrets")
 local kv = require("bazaar.kv")
-local hasAttachments, loadedAttachments = pcall(function()
-  return require("bazaar.attachments")
-end)
-local attachmentsMod = hasAttachments and loadedAttachments or nil
+local function optionalRequire(name)
+  local ok, mod = pcall(require, name)
+  return ok and mod or nil
+end
+local auditMod = optionalRequire("bazaar.audit")
+local reviewMod = optionalRequire("bazaar.review")
+local attachmentsMod = optionalRequire("bazaar.attachments")
 
 local frameMod = require("./frame")
 local contentMod = require("./content")
@@ -39,75 +42,75 @@ local resourceName = contentMod.resourceName
 local newLarkApiError = outboundMod.newLarkApiError
 local newLarkTransportError = outboundMod.newLarkTransportError
 local isLarkApiError = outboundMod.isLarkApiError
+local isLarkTransportError = outboundMod.isLarkTransportError
 local MAX_MARKDOWN_CODEPOINTS = outboundMod.MAX_MARKDOWN_CODEPOINTS
-local isAmbiguousDeliveryError = outboundMod.isAmbiguousDeliveryError
+local classifyChannelError = outboundMod.classifyChannelError
 local isFatalAuthError = outboundMod.isFatalAuthError
-local isRateLimitError = outboundMod.isRateLimitError
 local isTokenInvalidError = outboundMod.isTokenInvalidError
 local markdownPostContent = outboundMod.markdownPostContent
 local splitMarkdown = outboundMod.splitMarkdown
 local validateAttachmentMeta = outboundMod.validateAttachmentMeta
 
-local CONTROL_METHOD = 0
-local DATA_METHOD = 1
-local HEADER_TYPE = "type"
-local HEADER_MESSAGE_ID = "message_id"
-local HEADER_SUM = "sum"
-local HEADER_SEQ = "seq"
-local HEADER_BIZ_RT = "biz_rt"
-local MESSAGE_EVENT = "event"
-local MESSAGE_CARD = "card"
-local MESSAGE_PING = "ping"
-local MESSAGE_PONG = "pong"
-
-local REGION_BASE_URLS = {
-  feishu = "https://open.feishu.cn",
-  lark = "https://open.larksuite.com",
-}
-
-local CARD_EVENT_TYPES = {
-  ["card.action.trigger"] = true,
-  ["p2.card.action.trigger"] = true,
-}
-local VALID_CHAT_TYPES = {
-  p2p = true,
-  group = true,
-  topic = true,
-}
-local AGENT_SENDER_TYPES = {
-  app = true,
-  bot = true,
-  system = true,
-}
-
-local API_TIMEOUT_MS = 30000
-local MEDIA_TIMEOUT_MS = 60000
-local CALL_TIMEOUT_MS = 10000
-local CARD_UPDATE_TIMEOUT_MS = 10000
-local TOKEN_REFRESH_MARGIN_MS = 600000
-local FRAGMENT_EXPIRY_MS = 5000
-local WS_HEARTBEAT_INTERVAL_MS = 30000
-local STARTUP_RETRY_MS = 250
-local STARTUP_CONNECT_BUDGET_MS = 15000
-local DISCONNECT_CLOSE_BUDGET_MS = 5000
-local NAME_HIT_TTL_MS = 24 * 60 * 60 * 1000
-local NAME_MISS_TTL_MS = 5 * 60 * 1000
-local MAX_DEDUP_EVENTS = 2048
-local MAX_RATE_LIMIT_RETRIES = 3
-local MAX_DELIVERY_RETRIES = 2
-local READ_MARKER_EMOJI = "Get"
-
-local KV_DM_HANDLE_PREFIX = "lark:dm:"
-local KV_DM_CHAT_PREFIX = "lark:dm_chat:"
-local KV_TOPIC_ROOT_PREFIX = "lark:topic_root:"
-
-local MONTH_MAP = {
-  jan = 1, feb = 2, mar = 3, apr = 4, may = 5, jun = 6,
-  jul = 7, aug = 8, sep = 9, oct = 10, nov = 11, dec = 12,
+local C = {
+  CONTROL_METHOD = 0,
+  DATA_METHOD = 1,
+  HEADER_TYPE = "type",
+  HEADER_MESSAGE_ID = "message_id",
+  HEADER_SUM = "sum",
+  HEADER_SEQ = "seq",
+  HEADER_BIZ_RT = "biz_rt",
+  MESSAGE_EVENT = "event",
+  MESSAGE_CARD = "card",
+  MESSAGE_PING = "ping",
+  MESSAGE_PONG = "pong",
+  REGION_BASE_URLS = {
+    feishu = "https://open.feishu.cn",
+    lark = "https://open.larksuite.com",
+  },
+  CARD_EVENT_TYPES = {
+    ["card.action.trigger"] = true,
+    ["p2.card.action.trigger"] = true,
+  },
+  VALID_CHAT_TYPES = {
+    p2p = true,
+    group = true,
+    topic = true,
+  },
+  AGENT_SENDER_TYPES = {
+    app = true,
+    bot = true,
+    system = true,
+  },
+  API_TIMEOUT_MS = 30000,
+  STARTUP_TIMEOUT_MS = 60000,
+  TOKEN_TIMEOUT_MS = 60000,
+  RECONNECT_ENDPOINT_TIMEOUT_MS = 30000,
+  OUTBOUND_DEFAULT_TIMEOUT_MS = 600000,
+  MEDIA_TIMEOUT_MS = 60000,
+  CALL_TIMEOUT_MS = 10000,
+  CARD_UPDATE_TIMEOUT_MS = 10000,
+  TOKEN_REFRESH_MARGIN_MS = 600000,
+  FRAGMENT_EXPIRY_MS = 5000,
+  WS_HEARTBEAT_INTERVAL_MS = 30000,
+  STARTUP_RETRY_MS = 250,
+  DISCONNECT_CLOSE_BUDGET_MS = 5000,
+  NAME_HIT_TTL_MS = 24 * 60 * 60 * 1000,
+  NAME_MISS_TTL_MS = 5 * 60 * 1000,
+  MAX_DEDUP_EVENTS = 2048,
+  DELIVERY_CACHE_TTL_MS = 15 * 60 * 1000,
+  MAX_DELIVERY_CACHE = 128,
+  READ_MARKER_EMOJI = "Get",
+  KV_DM_HANDLE_PREFIX = "lark:dm:",
+  KV_DM_CHAT_PREFIX = "lark:dm_chat:",
+  KV_TOPIC_ROOT_PREFIX = "lark:topic_root:",
+  MONTH_MAP = {
+    jan = 1, feb = 2, mar = 3, apr = 4, may = 5, jun = 6,
+    jul = 7, aug = 8, sep = 9, oct = 10, nov = 11, dec = 12,
+  },
 }
 
 -- Connection & configuration state
-local apiBase = REGION_BASE_URLS.feishu
+local apiBase = C.REGION_BASE_URLS.feishu
 local regionKey = "feishu"
 local appId = ""
 local appSecret = ""
@@ -122,20 +125,20 @@ local stopping = false
 local wsHandle = nil
 local activeEndpoint = nil
 local reconnectTimer = nil
-local reconnectBackoffMs = 1000
 local reconnectAttempts = 0
 local wsGeneration = 0
 
 -- Caches & queues
 local fragments = {} -- message_id -> { total, updatedMs, count, parts = { [seq] = bytes } }
-local dedupNodes = {} -- event_id -> { key, prev, next }
-local dedupHead = nil
-local dedupTail = nil
-local dedupSize = 0
+local dedup = { nodes = {}, head = nil, tail = nil, size = 0 }
 local senderNameCache = {} -- open_id -> { expiresAt, name }
 local groupNameCache = {} -- chat_id -> { expiresAt, name }
+local groupPlaceholders = {} -- chat_id -> true (once per run, matching 0.3 _group_messages)
 local dmChatIds = {} -- peer_open_id -> oc_chat_id
 local topicRoots = {} -- thread_id -> root/anchor message_id
+
+-- Outbound delivery retry state cache (0.3 _Delivery parity: media keys, topic anchor, deterministic uuids)
+local deliveryCache = { byAttempt = {}, byFingerprint = {}, order = {} }
 
 -- Ordered inbound event pipeline (bazaar.task.channel FIFO worker)
 local eventChannel = nil
@@ -145,8 +148,11 @@ local pendingByToken = {} -- callback token -> entry
 local pendingByPromptId = {} -- promptId -> entry
 local activeCardTasks = {} -- { [tracker] = true }
 
--- Async deduplicated turn-event read-marker tracking (bounded ring)
-local reactionState = { max = 512, seen = {}, order = {} }
+-- Async deduplicated turn-event read-marker tracking per (sessionId, turnId, target) (0.3 _reading parity)
+local activeReadMarkers = {}
+
+-- Grouped internal audit & utility helpers (keeps top-level locals well within Lua's 200 limit)
+local auditHelpers = {}
 
 -- ---------------- Timer & Utility Helpers ----------------
 
@@ -217,6 +223,66 @@ local function errMessage(err)
   return tostring(err or "")
 end
 
+function auditHelpers.errorClassName(err)
+  if type(err) == "table" and type(err.name) == "string" and err.name ~= "" then
+    return err.name
+  end
+  return "Error"
+end
+
+function auditHelpers.transportErrorKind(err)
+  if isLarkApiError(err) then
+    return "lark_" .. tostring(err.providerCode or err.httpStatus)
+  end
+  if isLarkTransportError(err) then
+    return tostring(err.errorKind or "TransportError")
+  end
+  if isFrameDecodeError(err) then
+    return "frame_decode"
+  end
+  return auditHelpers.errorClassName(err)
+end
+
+function auditHelpers.emit(eventType, payload, errObj, level)
+  if not auditMod or not auditMod.emit then
+    return
+  end
+  local opts = {
+    context = { channel = "lark" },
+  }
+  if type(level) == "string" and level ~= "" then
+    opts.level = level
+  end
+  if errObj ~= nil then
+    opts.error = errObj
+  end
+  pcall(auditMod.emit, eventType, payload or {}, opts)
+end
+
+local function delayMsFromSeconds(seconds)
+  if not isFiniteNumber(seconds) or seconds <= 0 then
+    return 0
+  end
+  return math.ceil(seconds * 1000)
+end
+
+local function computeReconnectDelayMs(cfg)
+  local nonceSec = (type(cfg) == "table" and isFiniteNumber(cfg.reconnectNonce))
+      and math.max(0, cfg.reconnectNonce)
+    or 30
+  local intervalSec = (type(cfg) == "table" and isFiniteNumber(cfg.reconnectInterval))
+      and math.max(0, cfg.reconnectInterval)
+    or 120
+  local nonceMs = 0
+  if nonceSec > 0 then
+    local b1, b2, b3, b4 = string.byte(crypto.randomBytes(4), 1, 4)
+    local u32 = ((b1 << 24) | (b2 << 16) | (b3 << 8) | b4)
+    local u = u32 / 4294967296.0
+    nonceMs = delayMsFromSeconds(u * nonceSec)
+  end
+  return nonceMs + delayMsFromSeconds(intervalSec)
+end
+
 local function replaceLiteral(str, needle, replacement)
   if needle == "" then
     return str
@@ -275,15 +341,6 @@ local function randomBase64Url(numBytes)
   return (b64:gsub("%+", "-"):gsub("/", "_"):gsub("=+$", ""))
 end
 
-local function randomIntBelow(cap)
-  if cap <= 0 then
-    return 0
-  end
-  local b1, b2, b3, b4 = string.byte(crypto.randomBytes(4), 1, 4)
-  local u32 = ((b1 << 24) | (b2 << 16) | (b3 << 8) | b4)
-  return u32 % cap
-end
-
 local function generateUuid()
   local raw = crypto.randomBytes(16)
   local b = { string.byte(raw, 1, 16) }
@@ -295,6 +352,20 @@ local function generateUuid()
     .. "-" .. string.sub(hex, 9, 12)
     .. "-" .. string.sub(hex, 13, 16)
     .. "-" .. string.sub(hex, 17, 20)
+    .. "-" .. string.sub(hex, 21, 32)
+end
+
+local function deterministicUuid(attemptId, partIdx)
+  if type(attemptId) ~= "string" or attemptId == "" then
+    return generateUuid()
+  end
+  local hex = crypto.sha256("lark:send:" .. attemptId .. ":" .. tostring(partIdx))
+  local variantNibble = tonumber(string.sub(hex, 17, 17), 16) or 0
+  local patchedVariant = string.format("%x", (variantNibble & 0x3) | 0x8)
+  return string.sub(hex, 1, 8)
+    .. "-" .. string.sub(hex, 9, 12)
+    .. "-5" .. string.sub(hex, 14, 16)
+    .. "-" .. patchedVariant .. string.sub(hex, 18, 20)
     .. "-" .. string.sub(hex, 21, 32)
 end
 
@@ -348,7 +419,7 @@ local function parseHttpDateMs(str)
   if not d then
     return nil
   end
-  local mNum = MONTH_MAP[string.lower(mon)]
+  local mNum = C.MONTH_MAP[string.lower(mon)]
   local yNum, dNum = tonumber(y), tonumber(d)
   local hNum, minNum, sNum = tonumber(hh), tonumber(mm), tonumber(ss)
   if not (mNum and yNum and dNum and hNum and minNum and sNum) then
@@ -384,60 +455,19 @@ end
 
 -- ---------------- Region, Target & Conversation Key ----------------
 
-local function deriveRegionKey(baseUrl, configuredRegion)
-  local ok, parsed = pcall(urlMod.parse, baseUrl)
-  if ok and type(parsed) == "table" and type(parsed.hostname) == "string" and parsed.hostname ~= "" then
-    local hostname = string.lower(parsed.hostname)
-    if hostname == "open.larksuite.com" or string.sub(hostname, -14) == ".larksuite.com" then
-      return "lark"
-    end
-    if hostname == "open.feishu.cn" or string.sub(hostname, -10) == ".feishu.cn" then
-      return "feishu"
-    end
-    return (configuredRegion ~= "" and configuredRegion) or hostname
-  end
-  return (configuredRegion ~= "" and configuredRegion) or "feishu"
-end
-
-local function resolveRegionAndDomain(config)
+local function resolveRegion(config)
   local cfg = type(config) == "table" and config or {}
   local rawRegion = string.lower(trim(cfg.region))
-  local rawDomain = trim(cfg.domain):gsub("/+$", "")
-
-  if rawRegion ~= "" and not REGION_BASE_URLS[rawRegion] then
+  if rawRegion == "" then
+    rawRegion = "feishu"
+  end
+  local resolvedBase = C.REGION_BASE_URLS[rawRegion]
+  if not resolvedBase then
     error('lark: unsupported region "' .. rawRegion .. '" (expected "feishu" or "lark")', 0)
   end
-
-  local resolvedBase = ""
-  if rawDomain ~= "" then
-    if rawRegion == "lark" and rawDomain == REGION_BASE_URLS.feishu then
-      -- Handle UI forms that populate default domain alongside explicit region="lark".
-      resolvedBase = REGION_BASE_URLS.lark
-    else
-      local ok, parsed = pcall(urlMod.parse, rawDomain)
-      local scheme = (ok and type(parsed) == "table" and type(parsed.scheme) == "string")
-          and string.lower(parsed.scheme)
-        or ""
-      local hostname = (ok and type(parsed) == "table" and type(parsed.hostname) == "string")
-          and parsed.hostname
-        or ""
-      if not ok or hostname == "" then
-        error('lark: invalid domain URL "' .. rawDomain .. '"', 0)
-      end
-      if scheme ~= "https" and scheme ~= "http" then
-        error('lark: domain must use http or https scheme: "' .. rawDomain .. '"', 0)
-      end
-      resolvedBase = rawDomain
-    end
-  elseif rawRegion ~= "" then
-    resolvedBase = REGION_BASE_URLS[rawRegion]
-  else
-    resolvedBase = REGION_BASE_URLS.feishu
-  end
-
   return {
     apiBase = resolvedBase,
-    regionKey = deriveRegionKey(resolvedBase, rawRegion),
+    regionKey = rawRegion,
   }
 end
 
@@ -645,7 +675,7 @@ local function requestJson(methodName, httpMethod, path, opts)
   local params = opts.params
   local body = opts.body
   local headers = opts.headers
-  local timeoutMs = opts.timeoutMs or API_TIMEOUT_MS
+  local timeoutMs = opts.timeoutMs or C.API_TIMEOUT_MS
 
   local url = apiBase .. path
   if type(params) == "table" then
@@ -785,7 +815,7 @@ local function refreshTenantToken()
     "/open-apis/auth/v3/tenant_access_token/internal",
     {
       body = { app_id = appId, app_secret = appSecret },
-      timeoutMs = API_TIMEOUT_MS,
+      timeoutMs = C.TOKEN_TIMEOUT_MS,
     }
   )
   local token = type(body.tenant_access_token) == "string" and trim(body.tenant_access_token) or ""
@@ -810,7 +840,7 @@ local function refreshTenantToken()
       0
     )
   end
-  local marginMs = math.min(TOKEN_REFRESH_MARGIN_MS, math.max(1000, expire * 500))
+  local marginMs = math.min(C.TOKEN_REFRESH_MARGIN_MS, math.max(1000, expire * 500))
   cachedToken = token
   registerSecret(token)
   tokenRefreshAt = issuedMs + expire * 1000 - marginMs
@@ -846,15 +876,12 @@ local function larkRequest(methodName, httpMethod, path, opts)
   opts = type(opts) == "table" and opts or {}
   local params = opts.params
   local body = opts.body
-  local timeoutMs = opts.timeoutMs or API_TIMEOUT_MS
-  local maxRateLimitRetries = opts.maxRateLimitRetries
-  if maxRateLimitRetries == nil then
-    maxRateLimitRetries = MAX_RATE_LIMIT_RETRIES
-  end
+  local timeoutMs = opts.timeoutMs or C.API_TIMEOUT_MS
 
+  -- 0.3 parity (F32 / api.py:391-418): no internal rate-limit/transport retry loops here;
+  -- core ChannelRetryPolicy owns outbound retries. Only refresh an expired tenant token once.
   local tokenRetried = false
   local forceRefresh = false
-  local rateLimitAttempt = 0
 
   while true do
     local token = getTenantToken(forceRefresh)
@@ -873,12 +900,6 @@ local function larkRequest(methodName, httpMethod, path, opts)
       invalidateTenantToken(token)
       tokenRetried = true
       forceRefresh = true
-    elseif isRateLimitError(err) and rateLimitAttempt < maxRateLimitRetries and not stopping then
-      local delay = (err.retryAfterMs and err.retryAfterMs > 0)
-          and err.retryAfterMs
-        or math.min(1000 * (1 << rateLimitAttempt), 15000)
-      rateLimitAttempt = rateLimitAttempt + 1
-      sleepMs(delay)
     else
       error(err, 0)
     end
@@ -907,9 +928,9 @@ local function parseClientConfig(payload, fallback)
     return def
   end
   return {
-    pingInterval = numOr(payload.PingInterval, base.pingInterval, 1),
+    pingInterval = numOr(payload.PingInterval, base.pingInterval, 0),
     reconnectCount = numOr(payload.ReconnectCount, base.reconnectCount, -1),
-    reconnectInterval = numOr(payload.ReconnectInterval, base.reconnectInterval, 1),
+    reconnectInterval = numOr(payload.ReconnectInterval, base.reconnectInterval, 0),
     reconnectNonce = numOr(payload.ReconnectNonce, base.reconnectNonce, 0),
   }
 end
@@ -917,7 +938,7 @@ end
 local function fetchWsEndpoint(timeoutMs)
   local body = requestJson("ws_endpoint", "POST", "/callback/ws/endpoint", {
     body = { AppID = appId, AppSecret = appSecret },
-    timeoutMs = timeoutMs or API_TIMEOUT_MS,
+    timeoutMs = timeoutMs or C.API_TIMEOUT_MS,
   })
   local data = body.data
   if not isRecord(data) then
@@ -1022,7 +1043,8 @@ local function parseBotInfo(payload)
     error("lark: bot info is missing valid open_id", 0)
   end
   local rawName = not isNull(bot.app_name) and bot.app_name or bot.name
-  local appName = appId
+  -- 0.3 parity (F129 / identity.py:108-113): leave name nil when app_name/name is absent (no appId fallback).
+  local appName = nil
   if not isNull(rawName) then
     local validName = providerText(rawName)
     if not validName then
@@ -1036,7 +1058,17 @@ end
 -- ---------------- Directory Lookups & Caches ----------------
 
 local function nameExpiryMs(name)
-  return monoNowMs() + (name and NAME_HIT_TTL_MS or NAME_MISS_TTL_MS)
+  return monoNowMs() + (name and C.NAME_HIT_TTL_MS or C.NAME_MISS_TTL_MS)
+end
+
+function auditHelpers.directoryFailed(methodName, err)
+  local safeErr = scrubSecrets(errMessage(err))
+  auditHelpers.emit("channel.directory.failed", {
+    method = methodName,
+  }, {
+    kind = auditHelpers.errorClassName(err),
+    message = safeErr,
+  })
 end
 
 local function lookupSenderName(openId)
@@ -1051,7 +1083,7 @@ local function lookupSenderName(openId)
     "contact_user",
     "GET",
     "/open-apis/contact/v3/users/" .. encodeComponentStrict(openId),
-    { params = { user_id_type = "open_id" }, timeoutMs = CALL_TIMEOUT_MS, maxRateLimitRetries = 1 }
+    { params = { user_id_type = "open_id" }, timeoutMs = C.CALL_TIMEOUT_MS }
   )
   if ok and isRecord(res) then
     local user = (isRecord(res.data) and isRecord(res.data.user)) and res.data.user
@@ -1069,6 +1101,7 @@ local function lookupSenderName(openId)
       end
     end
   elseif not ok then
+    auditHelpers.directoryFailed("contact_user", res)
     log.warn("lark contact user lookup failed", {
       openId = openId,
       error = scrubSecrets(errMessage(res)),
@@ -1076,7 +1109,7 @@ local function lookupSenderName(openId)
   end
   senderNameCache[openId] = { expiresAt = nameExpiryMs(name), name = name }
   for _, alias in ipairs(aliases) do
-    kvSetAsync(KV_DM_HANDLE_PREFIX .. string.lower(alias), openId)
+    kvSetAsync(C.KV_DM_HANDLE_PREFIX .. string.lower(alias), openId)
   end
   return name
 end
@@ -1092,12 +1125,13 @@ local function lookupGroupName(chatId)
     "chat_get",
     "GET",
     "/open-apis/im/v1/chats/" .. encodeComponentStrict(chatId),
-    { timeoutMs = CALL_TIMEOUT_MS, maxRateLimitRetries = 1 }
+    { timeoutMs = C.CALL_TIMEOUT_MS }
   )
   if ok and isRecord(res) then
     local data = isRecord(res.data) and res.data or res
     name = providerText(data.name)
   elseif not ok then
+    auditHelpers.directoryFailed("chat_get", res)
     log.warn("lark chat title lookup failed", {
       chatId = chatId,
       error = scrubSecrets(errMessage(res)),
@@ -1112,7 +1146,7 @@ local function rememberDmChat(openId, chatId)
     return
   end
   dmChatIds[openId] = chatId
-  kvSet(KV_DM_CHAT_PREFIX .. openId, chatId)
+  kvSet(C.KV_DM_CHAT_PREFIX .. openId, chatId)
 end
 
 local function getDmChatId(openId)
@@ -1123,7 +1157,7 @@ local function getDmChatId(openId)
   if inMem then
     return inMem
   end
-  local fromKv = kvGet(KV_DM_CHAT_PREFIX .. openId)
+  local fromKv = kvGet(C.KV_DM_CHAT_PREFIX .. openId)
   local valid = providerText(fromKv)
   if valid then
     dmChatIds[openId] = valid
@@ -1137,7 +1171,7 @@ local function rememberTopicRoot(threadId, rootMessageId)
     return
   end
   topicRoots[threadId] = rootMessageId
-  kvSet(KV_TOPIC_ROOT_PREFIX .. threadId, rootMessageId)
+  kvSet(C.KV_TOPIC_ROOT_PREFIX .. threadId, rootMessageId)
 end
 
 local function getTopicRoot(threadId)
@@ -1148,7 +1182,7 @@ local function getTopicRoot(threadId)
   if inMem then
     return inMem
   end
-  local fromKv = kvGet(KV_TOPIC_ROOT_PREFIX .. threadId)
+  local fromKv = kvGet(C.KV_TOPIC_ROOT_PREFIX .. threadId)
   local valid = providerText(fromKv)
   if valid then
     topicRoots[threadId] = valid
@@ -1159,9 +1193,83 @@ end
 
 -- ---------------- Inbound Attachments & Message Mapping ----------------
 
-local function downloadResourceAttachment(messageId, resource)
+function dedup.reset()
+  dedup.nodes = {}
+  dedup.head = nil
+  dedup.tail = nil
+  dedup.size = 0
+end
+
+function dedup.hasSeen(eventId)
+  if not eventId or eventId == "" then
+    return false
+  end
+  local existing = dedup.nodes[eventId]
+  if not existing then
+    return false
+  end
+  -- Move to tail (most recently seen)
+  if existing ~= dedup.tail then
+    if existing.prev then
+      existing.prev.next = existing.next
+    else
+      dedup.head = existing.next
+    end
+    if existing.next then
+      existing.next.prev = existing.prev
+    end
+    existing.prev = dedup.tail
+    existing.next = nil
+    if dedup.tail then
+      dedup.tail.next = existing
+    else
+      dedup.head = existing
+    end
+    dedup.tail = existing
+  end
+  return true
+end
+
+function dedup.record(eventId)
+  if not eventId or eventId == "" then
+    return
+  end
+  if dedup.hasSeen(eventId) then
+    return
+  end
+  local node = { key = eventId, prev = dedup.tail, next = nil }
+  dedup.nodes[eventId] = node
+  if dedup.tail then
+    dedup.tail.next = node
+  else
+    dedup.head = node
+  end
+  dedup.tail = node
+  dedup.size = dedup.size + 1
+
+  while dedup.size > C.MAX_DEDUP_EVENTS and dedup.head do
+    local oldest = dedup.head
+    dedup.head = oldest.next
+    if dedup.head then
+      dedup.head.prev = nil
+    else
+      dedup.tail = nil
+    end
+    oldest.next = nil
+    oldest.prev = nil
+    dedup.nodes[oldest.key] = nil
+    dedup.size = dedup.size - 1
+  end
+end
+
+-- 0.3 parity (F17/F127 / attachments.py:19-68): emit attachment descriptors lazily
+-- during inbound mapping without downloading body bytes before conversation approval.
+local function buildLazyAttachmentDescriptor(messageId, ordinal, resource)
   if not resource.fileKey then
     return {
+      attachmentId = "",
+      ordinal = ordinal,
+      kind = resource.resourceType,
       filename = resource.name,
       contentType = resource.mediaType or "",
       status = "failed",
@@ -1171,18 +1279,114 @@ local function downloadResourceAttachment(messageId, resource)
   local downloadType = DOWNLOAD_TYPES[resource.resourceType]
   if not downloadType then
     return {
+      attachmentId = "",
+      ordinal = ordinal,
+      kind = resource.resourceType,
       filename = resource.name,
       contentType = resource.mediaType or "",
       status = "failed",
       errorReason = "resource_download_unsupported",
     }
   end
+  local fallbackCt = fallbackContentType(resource)
+  local initialName = resourceName({
+    eventName = resource.name,
+    responseName = nil,
+    mediaType = fallbackCt ~= "" and fallbackCt or nil,
+    resourceType = resource.resourceType,
+  })
+  return {
+    attachmentId = "",
+    ordinal = ordinal,
+    kind = resource.resourceType,
+    filename = initialName,
+    contentType = fallbackCt,
+    remoteRef = {
+      providerMessageId = messageId,
+      fileKey = resource.fileKey,
+      downloadType = downloadType,
+      resourceType = resource.resourceType,
+      eventName = resource.name,
+      explicitName = resource.explicitName or "",
+      mediaType = resource.mediaType or "",
+    },
+  }
+end
+
+-- 0.3 parity (F17/F125 / attachments.py:71-78): host invokes downloadAttachment ONLY after
+-- conversation approval & message persistence; stream with maxBytes = 0 (unlimited).
+local function downloadAttachment(req)
+  local r = type(req) == "table" and req or {}
+  local att = type(r.attachment) == "table" and r.attachment or {}
+  local rawRef = att.remoteRef
+  local ref = nil
+  if isRecord(rawRef) then
+    ref = rawRef
+  elseif type(rawRef) == "string" and rawRef ~= "" then
+    local decOk, dec = pcall(json.decode, rawRef)
+    if decOk and isRecord(dec) then
+      ref = dec
+    end
+  end
+
+  local resourceType = (ref and providerText(ref.resourceType))
+    or providerText(att.kind)
+    or "file"
+  local eventName = (ref and providerText(ref.eventName))
+    or providerText(att.filename)
+    or resourceType
+  local explicitName = (ref and type(ref.explicitName) == "string") and ref.explicitName or ""
+  local rawMediaType = (ref and providerText(ref.mediaType))
+    or providerText(att.contentType)
+    or nil
+  local fallbackCt = fallbackContentType({
+    mediaType = rawMediaType,
+    resourceType = resourceType,
+  })
+
   if not attachmentsMod then
     return {
-      filename = resource.name,
-      contentType = resource.mediaType or "",
-      status = "failed",
+      attachmentId = "",
+      filename = eventName,
+      contentType = fallbackCt,
       errorReason = "attachments_permission_unavailable",
+    }
+  end
+  if not ref then
+    return {
+      attachmentId = "",
+      filename = eventName,
+      contentType = fallbackCt,
+      errorReason = "missing_remote_ref",
+    }
+  end
+
+  local messageId = providerText(ref.providerMessageId) or providerText(ref.messageId)
+  local fileKey = providerText(ref.fileKey)
+  local downloadType = providerText(ref.downloadType) or DOWNLOAD_TYPES[resourceType]
+
+  if not fileKey then
+    return {
+      attachmentId = "",
+      filename = eventName,
+      contentType = fallbackCt,
+      errorReason = "missing_resource_key",
+    }
+  end
+  if not downloadType then
+    return {
+      attachmentId = "",
+      filename = eventName,
+      contentType = fallbackCt,
+      errorReason = "resource_download_unsupported",
+    }
+  end
+  if not messageId then
+    return {
+      attachmentId = "",
+      filename = eventName,
+      contentType = fallbackCt,
+      errorReason = "missing_message_id",
     }
   end
 
@@ -1190,14 +1394,12 @@ local function downloadResourceAttachment(messageId, resource)
     .. "/open-apis/im/v1/messages/"
     .. encodeComponentStrict(messageId)
     .. "/resources/"
-    .. encodeComponentStrict(resource.fileKey)
+    .. encodeComponentStrict(fileKey)
     .. "?type="
     .. encodeComponentStrict(downloadType)
-  local fallbackCt = fallbackContentType(resource)
 
   local tokenRetried = false
   local forceRefresh = false
-  local rateLimitAttempt = 0
 
   while true do
     local tokOk, token = pcall(getTenantToken, forceRefresh)
@@ -1206,9 +1408,9 @@ local function downloadResourceAttachment(messageId, resource)
       local reason = string.sub(scrubSecrets(errMessage(token)), 1, 256)
       log.warn("lark attachment token failed", { messageId = messageId, error = reason })
       return {
-        filename = resource.name,
+        attachmentId = "",
+        filename = eventName,
         contentType = fallbackCt,
-        status = "failed",
         errorReason = reason,
       }
     end
@@ -1216,8 +1418,9 @@ local function downloadResourceAttachment(messageId, resource)
     local dlReq = {
       url = url,
       headers = { Authorization = "Bearer " .. token },
-      filename = resource.explicitName or "",
-      timeoutMs = MEDIA_TIMEOUT_MS,
+      filename = explicitName,
+      maxBytes = 0,
+      timeoutMs = C.MEDIA_TIMEOUT_MS,
     }
     if fallbackCt ~= "" then
       dlReq.contentType = fallbackCt
@@ -1230,10 +1433,10 @@ local function downloadResourceAttachment(messageId, resource)
         or nil
       local resolvedCt = (meta.contentType and meta.contentType ~= "") and meta.contentType or fallbackCt
       local finalName = resourceName({
-        eventName = resource.name,
+        eventName = eventName,
         responseName = responseName,
         mediaType = resolvedCt ~= "" and resolvedCt or nil,
-        resourceType = resource.resourceType,
+        resourceType = resourceType,
       })
       return {
         attachmentId = meta.attachmentId,
@@ -1249,19 +1452,16 @@ local function downloadResourceAttachment(messageId, resource)
       invalidateTenantToken(token)
       tokenRetried = true
       forceRefresh = true
-    elseif rateLimitAttempt < 2 and errMsg:find("%f[%w]HTTP 429%f[%W]") ~= nil and not stopping then
-      rateLimitAttempt = rateLimitAttempt + 1
-      sleepMs(1000 * rateLimitAttempt)
     else
       log.warn("lark attachment download failed", {
         messageId = messageId,
-        resourceType = resource.resourceType,
+        resourceType = resourceType,
         error = errMsg,
       })
       return {
-        filename = resource.name,
+        attachmentId = "",
+        filename = eventName,
         contentType = fallbackCt,
-        status = "failed",
         errorReason = string.sub(errMsg, 1, 256),
       }
     end
@@ -1294,9 +1494,9 @@ local function resolveSenderInfo(sender)
     }
   end
   local rawType = providerText(sender.sender_type)
-  if rawType and AGENT_SENDER_TYPES[rawType] then
+  if rawType and C.AGENT_SENDER_TYPES[rawType] then
     local isSelf = botIdentity and openId == botIdentity.id
-    local label = isSelf and botIdentity.name or openId
+    local label = (isSelf and botIdentity.name and botIdentity.name ~= "") and botIdentity.name or openId
     return {
       senderId = openId,
       senderHandle = label,
@@ -1364,10 +1564,8 @@ local function buildInboundEvent(msg, opts)
   })
 
   local attachments = {}
-  if not opts.skipAttachments then
-    for _, res in ipairs(projected.resources) do
-      attachments[#attachments + 1] = downloadResourceAttachment(messageId, res)
-    end
+  for idx, res in ipairs(projected.resources) do
+    attachments[#attachments + 1] = buildLazyAttachmentDescriptor(messageId, idx - 1, res)
   end
 
   local senderInfo = resolveSenderInfo(opts.sender)
@@ -1392,6 +1590,20 @@ local function buildInboundEvent(msg, opts)
     mentionsAgent = true
   end
 
+  local meta = {}
+  if type(opts.meta) == "table" then
+    for k, v in pairs(opts.meta) do
+      meta[k] = v
+    end
+  end
+  if meta.sender_kind == nil then
+    meta.sender_kind = senderInfo.senderType
+  end
+  if projected.contentError then
+    meta.content_parse_failed = true
+  end
+
+  local receivedAtMs = opts.receivedAtMs or wallNowMs()
   local occurredAtMs = providerTimeMs(msg.create_time)
   local ev = {
     type = "message",
@@ -1408,8 +1620,10 @@ local function buildInboundEvent(msg, opts)
     replyToId = opts.replyToId or "",
     mentionsAgent = mentionsAgent,
     silent = opts.silent and true or false,
-    timestampMs = occurredAtMs ~= nil and occurredAtMs or wallNowMs(),
+    timestampMs = occurredAtMs ~= nil and occurredAtMs or receivedAtMs,
+    receivedAtMs = receivedAtMs,
     attachments = json.array(attachments),
+    meta = meta,
   }
   if opts.parentConvKey and opts.parentConvKey ~= "" then
     ev.parentConversationKey = opts.parentConvKey
@@ -1423,15 +1637,96 @@ local function buildInboundEvent(msg, opts)
   return ev
 end
 
+function auditHelpers.messageFiltered(reason, msg)
+  local payload = { reason = reason }
+  if isRecord(msg) then
+    local providerMsgId = providerText(msg.message_id)
+    if providerMsgId then
+      payload.provider_message_id = providerMsgId
+    end
+  end
+  auditHelpers.emit("channel.message.filtered", payload, nil)
+end
+
+function auditHelpers.referenceUnresolved(parentId, reason)
+  auditHelpers.emit("channel.message.reference_unresolved", {
+    provider_message_id = parentId,
+    reason = reason,
+  }, nil)
+end
+
+local function lookupMainGroupReview(mainConvKey, chatId)
+  if not reviewMod or not reviewMod.status then
+    return nil, false
+  end
+  local keys = {}
+  if mainConvKey and mainConvKey ~= "" then
+    keys[#keys + 1] = mainConvKey
+  end
+  if chatId and chatId ~= "" then
+    local legacyKey = "group:" .. chatId
+    if legacyKey ~= mainConvKey then
+      keys[#keys + 1] = legacyKey
+    end
+  end
+  for _, k in ipairs(keys) do
+    local ok, status = pcall(reviewMod.status, k)
+    if not ok then
+      log.warn("lark review status lookup failed", {
+        conversationKey = k,
+        error = scrubSecrets(errMessage(status)),
+      })
+      return nil, false
+    end
+    if type(status) == "string" and status ~= "" then
+      return string.lower(status), true
+    end
+  end
+  return nil, true
+end
+
+local function emitGroupPlaceholder(chatId, mainConvKey, displayName, sender)
+  if groupPlaceholders[chatId] or not emitFn or stopping then
+    return
+  end
+  groupPlaceholders[chatId] = true
+  local senderInfo = resolveSenderInfo(sender)
+  local nowMs = wallNowMs()
+  emitFn({
+    type = "message",
+    target = "group:" .. chatId,
+    conversationKey = mainConvKey,
+    kind = "group",
+    displayName = displayName,
+    providerMsgId = "group:" .. chatId,
+    senderId = senderInfo.senderId,
+    senderHandle = senderInfo.senderHandle,
+    senderName = senderInfo.senderName,
+    senderType = senderInfo.senderType,
+    body = displayName,
+    replyToId = "",
+    mentionsAgent = true,
+    silent = false,
+    timestampMs = nowMs,
+    receivedAtMs = nowMs,
+    attachments = json.array({}),
+    meta = {
+      lark_event_type = "group",
+      sender_kind = senderInfo.senderType,
+    },
+  })
+end
+
 local function fetchQuotedParent(parentId, ctx)
   local ok, res = pcall(
     larkRequest,
     "message_get",
     "GET",
     "/open-apis/im/v1/messages/" .. encodeComponentStrict(parentId),
-    { params = { user_id_type = "open_id" }, timeoutMs = CALL_TIMEOUT_MS, maxRateLimitRetries = 1 }
+    { params = { user_id_type = "open_id" }, timeoutMs = C.CALL_TIMEOUT_MS }
   )
   if not ok then
+    auditHelpers.referenceUnresolved(parentId, "request_failed:" .. auditHelpers.errorClassName(res))
     log.warn("lark quoted parent fetch failed", {
       parentId = parentId,
       error = scrubSecrets(errMessage(res)),
@@ -1440,19 +1735,30 @@ local function fetchQuotedParent(parentId, ctx)
   end
   local items = isRecord(res.data) and res.data.items or nil
   if not isArray(items) or #items == 0 or not isRecord(items[1]) then
+    auditHelpers.referenceUnresolved(parentId, "malformed_response")
     log.warn("lark quoted parent malformed response", { parentId = parentId })
     return nil
   end
   local parent = adaptParentMessage(items[1])
   if not providerText(parent.message_id) then
+    auditHelpers.referenceUnresolved(parentId, "malformed_response")
     log.warn("lark quoted parent missing message_id", { parentId = parentId })
     return nil
   end
   if not isNull(parent.chat_id) and providerText(parent.chat_id) ~= ctx.chatId then
+    auditHelpers.referenceUnresolved(parentId, "parent_chat_mismatch")
     log.warn("lark quoted parent chat_id mismatch", { parentId = parentId, chatId = ctx.chatId })
     return nil
   end
-  -- 0.3 parity: never re-download quoted parent media on every reply.
+  local quotedMeta = {
+    quoted_backfill = true,
+    lark_chat_type = ctx.chatType,
+    threaded = ctx.threaded and true or false,
+  }
+  if ctx.topicApproved then
+    quotedMeta.review = "approved"
+  end
+  -- 0.3 parity (F127 / channel.py:713-730): preserve lazy attachment descriptors on quoted parents.
   local buildOk, ev = pcall(buildInboundEvent, parent, {
     target = ctx.target,
     convKey = ctx.convKey,
@@ -1465,9 +1771,11 @@ local function fetchQuotedParent(parentId, ctx)
     replyToId = "",
     forceMentionsAgent = false,
     silent = true,
-    skipAttachments = true,
+    receivedAtMs = ctx.receivedAtMs,
+    meta = quotedMeta,
   })
   if not buildOk then
+    auditHelpers.referenceUnresolved(parentId, "request_failed:" .. auditHelpers.errorClassName(ev))
     log.warn("lark quoted parent fetch failed", {
       parentId = parentId,
       error = scrubSecrets(errMessage(ev)),
@@ -1478,24 +1786,33 @@ local function fetchQuotedParent(parentId, ctx)
 end
 
 local function processInboundEvent(payloadObj)
-  if not emitFn or not isRecord(payloadObj) or not botIdentity then
+  if not emitFn or not botIdentity then
     return
   end
-  if payloadObj.schema ~= "2.0" then
+  if not isRecord(payloadObj) or payloadObj.schema ~= "2.0" then
+    auditHelpers.messageFiltered("invalid_envelope", nil)
     return
   end
   local header = payloadObj.header
   local event = payloadObj.event
   if not isRecord(header) or not isRecord(event) then
+    auditHelpers.messageFiltered("invalid_envelope", nil)
     return
   end
   if header.event_type ~= "im.message.receive_v1" then
+    auditHelpers.messageFiltered("unsupported_event_type", nil)
+    return
+  end
+
+  local eventId = providerText(header.event_id)
+  if eventId and dedup.hasSeen(eventId) then
     return
   end
 
   local msg = event.message
   local sender = event.sender
   if not isRecord(msg) or not isRecord(sender) then
+    auditHelpers.messageFiltered("invalid_message_event", msg)
     return
   end
 
@@ -1505,28 +1822,46 @@ local function processInboundEvent(payloadObj)
   local messageType = providerText(msg.message_type)
   local senderOpenId = readSenderOpenId(sender)
 
-  if not messageId or not chatId or not messageType or not senderOpenId then
+  if not messageId then
+    auditHelpers.messageFiltered("invalid_message_id", msg)
     return
   end
-  if not chatType or not VALID_CHAT_TYPES[chatType] then
+  if not chatId then
+    auditHelpers.messageFiltered("invalid_chat_id", msg)
+    return
+  end
+  if not chatType or not C.VALID_CHAT_TYPES[chatType] then
+    auditHelpers.messageFiltered("unsupported_chat_type", msg)
+    return
+  end
+  if not messageType then
+    auditHelpers.messageFiltered("invalid_message_type", msg)
+    return
+  end
+  if not senderOpenId then
+    auditHelpers.messageFiltered("invalid_sender", msg)
     return
   end
 
   -- Self-filter ANY message sent by the bot itself regardless of sender_type.
   if senderOpenId == botIdentity.id then
+    auditHelpers.messageFiltered("current_bot_message", msg)
     return
   end
 
   local threadVal, threadOk = optionalReference(msg.thread_id)
   if not threadOk then
+    auditHelpers.messageFiltered("invalid_thread_id", msg)
     return
   end
   local parentVal, parentOk = optionalReference(msg.parent_id)
   if not parentOk or parentVal == messageId then
+    auditHelpers.messageFiltered("invalid_parent_id", msg)
     return
   end
   local rootVal, rootOk = optionalReference(msg.root_id)
   if not rootOk then
+    auditHelpers.messageFiltered("invalid_root_id", msg)
     return
   end
 
@@ -1535,6 +1870,7 @@ local function processInboundEvent(payloadObj)
   local threadId = threadVal
   local parentId = parentVal
   local rootId = rootVal
+  local senderTypeRaw = providerText(sender.sender_type) or "unknown"
 
   -- Unify DM targets strictly on peer open_id (dm:${senderOpenId}[:thread:${threadId}]) while mapping oc_ chat_id.
   local target
@@ -1575,10 +1911,46 @@ local function processInboundEvent(payloadObj)
     displayName = groupTitle or chatId
   end
 
+  -- 0.3 parity (F126 / channel.py:577-585,617-668):
+  -- For pure topic groups whose main group conversation does not exist yet, emit a
+  -- group:<chat_id> placeholder message first to trigger main-group review.reply; only
+  -- inherit review="approved" onto a new topic when the main group is already approved.
+  local topicApproved = false
+  if not isDM and threadId then
+    local mainReview, reviewLookupOk = lookupMainGroupReview(parentConvKey, chatId)
+    if mainReview == "approved" then
+      topicApproved = true
+    elseif mainReview == nil and reviewLookupOk then
+      emitGroupPlaceholder(chatId, parentConvKey, displayName, sender)
+    end
+  end
+
+  local receivedAtMs = wallNowMs()
+  local meta = {
+    lark_event_type = "im.message.receive_v1",
+    lark_chat_type = chatType,
+    lark_sender_type = senderTypeRaw,
+    lark_threaded = (threadId ~= nil),
+    threaded = (threadId ~= nil),
+  }
+  if eventId then
+    meta.lark_event_id = eventId
+  end
+  if rootId then
+    meta.lark_root_id = rootId
+  end
+  if topicApproved then
+    meta.review = "approved"
+  end
+
   local replyToBot = false
   if parentId then
+    meta.provider_reply_to_message_id = parentId
     local quotedEvent = fetchQuotedParent(parentId, {
       chatId = chatId,
+      chatType = chatType,
+      threaded = (threadId ~= nil),
+      topicApproved = topicApproved,
       target = target,
       convKey = convKey,
       parentConvKey = parentConvKey,
@@ -1586,6 +1958,7 @@ local function processInboundEvent(payloadObj)
       parentDisplayName = displayName,
       kind = kind,
       displayName = displayName,
+      receivedAtMs = receivedAtMs,
     })
     if quotedEvent then
       if botIdentity and quotedEvent.senderId == botIdentity.id then
@@ -1594,6 +1967,8 @@ local function processInboundEvent(payloadObj)
       if emitFn and not stopping then
         emitFn(quotedEvent)
       end
+    else
+      meta.reply_fetch_failed = true
     end
   end
 
@@ -1610,14 +1985,16 @@ local function processInboundEvent(payloadObj)
     replyToBot = replyToBot,
     forceMentionsAgent = nil,
     silent = false,
+    receivedAtMs = receivedAtMs,
+    meta = meta,
   })
 
-  -- 0.3 parity: preserve bare @BotName pings even when stripped body is empty.
-  if childEvent.body == "" and #childEvent.attachments == 0 and not childEvent.mentionsAgent then
-    return
-  end
   if emitFn and not stopping then
     emitFn(childEvent)
+    -- 0.3 parity (F131): record event_id in memory dedup table ONLY AFTER emit succeeds.
+    if eventId then
+      dedup.record(eventId)
+    end
   end
 end
 
@@ -1634,6 +2011,13 @@ local function startEventWorker()
       end
       local ok, err = pcall(processInboundEvent, payloadObj)
       if not ok then
+        local kindName = auditHelpers.errorClassName(err)
+        auditHelpers.emit("channel.message.filtered", {
+          reason = "mapping_failed",
+        }, {
+          kind = kindName,
+          message = kindName,
+        })
         log.warn("lark event processing failed", {
           error = scrubSecrets(errMessage(err)),
         })
@@ -1648,67 +2032,6 @@ local function enqueueInboundEvent(payloadObj)
   if ch and not ch:closed() then
     ch:try_send(payloadObj)
   end
-end
-
-local function resetDedup()
-  dedupNodes = {}
-  dedupHead = nil
-  dedupTail = nil
-  dedupSize = 0
-end
-
-local function isDuplicateEventId(eventId)
-  if not eventId or eventId == "" then
-    return false
-  end
-  local existing = dedupNodes[eventId]
-  if existing then
-    -- Move to tail (most recently seen)
-    if existing ~= dedupTail then
-      if existing.prev then
-        existing.prev.next = existing.next
-      else
-        dedupHead = existing.next
-      end
-      if existing.next then
-        existing.next.prev = existing.prev
-      end
-      existing.prev = dedupTail
-      existing.next = nil
-      if dedupTail then
-        dedupTail.next = existing
-      else
-        dedupHead = existing
-      end
-      dedupTail = existing
-    end
-    return true
-  end
-
-  local node = { key = eventId, prev = dedupTail, next = nil }
-  dedupNodes[eventId] = node
-  if dedupTail then
-    dedupTail.next = node
-  else
-    dedupHead = node
-  end
-  dedupTail = node
-  dedupSize = dedupSize + 1
-
-  while dedupSize > MAX_DEDUP_EVENTS and dedupHead do
-    local oldest = dedupHead
-    dedupHead = oldest.next
-    if dedupHead then
-      dedupHead.prev = nil
-    else
-      dedupTail = nil
-    end
-    oldest.next = nil
-    oldest.prev = nil
-    dedupNodes[oldest.key] = nil
-    dedupSize = dedupSize - 1
-  end
-  return false
 end
 
 -- ---------------- Interactive Approval Cards (Card JSON 2.0) ----------------
@@ -1813,13 +2136,31 @@ local function awaitTrackedTask(tracker)
   pcall(task.multi_wait, tracker.token)
 end
 
+function auditHelpers.approvalCallbackRejected(reason)
+  auditHelpers.emit("channel.approval.callback_rejected", {
+    reason = reason,
+  }, nil)
+end
+
+function auditHelpers.approvalEditFailed(fallbackMethod, err)
+  local methodName = ((isLarkApiError(err) or isLarkTransportError(err)) and type(err.method) == "string" and err.method ~= "")
+      and err.method
+    or fallbackMethod
+  auditHelpers.emit("channel.approval.edit_failed", {
+    method = methodName,
+  }, {
+    kind = auditHelpers.errorClassName(err),
+    message = scrubSecrets(errMessage(err)),
+  })
+end
+
 local function redrawCard(updateToken, card)
   local ok, err = pcall(larkRequest, "card_update", "POST", "/open-apis/interactive/v1/card/update", {
     body = { token = updateToken, card = card },
-    timeoutMs = CARD_UPDATE_TIMEOUT_MS,
-    maxRateLimitRetries = 1,
+    timeoutMs = C.CARD_UPDATE_TIMEOUT_MS,
   })
   if not ok then
+    auditHelpers.approvalEditFailed("card_update", err)
     log.warn("lark card update failed", { error = scrubSecrets(errMessage(err)) })
   end
 end
@@ -1832,11 +2173,11 @@ local function patchCardMessage(messageId, card)
     "/open-apis/im/v1/messages/" .. encodeComponentStrict(messageId),
     {
       body = { content = json.encode(card) },
-      timeoutMs = CARD_UPDATE_TIMEOUT_MS,
-      maxRateLimitRetries = 1,
+      timeoutMs = C.CARD_UPDATE_TIMEOUT_MS,
     }
   )
   if not ok then
+    auditHelpers.approvalEditFailed("message_patch", err)
     log.warn("lark card close patch failed", {
       messageId = messageId,
       error = scrubSecrets(errMessage(err)),
@@ -1849,8 +2190,6 @@ local function closePendingPrompt(entry, statusText)
     return
   end
   entry.settled = true
-  cancelTimer(entry.timer)
-  entry.timer = nil
   pendingByToken[entry.token] = nil
   pendingByPromptId[entry.promptId] = nil
   if not entry.messageId then
@@ -1908,18 +2247,21 @@ end
 local function handleCardCallback(payloadObj)
   local cb = parseCardCallback(payloadObj)
   if not cb then
+    auditHelpers.approvalCallbackRejected("invalid_callback")
     log.warn("lark card callback rejected", { reason = "invalid_callback" })
     return { payload = buildToastAck("Approval is no longer valid", "warning"), after = nil }
   end
 
   local entry = pendingByToken[cb.token]
   if not entry or entry.settled then
+    auditHelpers.approvalCallbackRejected("not_pending")
     log.warn("lark card callback rejected", { reason = "not_pending" })
     return { payload = buildToastAck("Approval is no longer valid", "warning"), after = nil }
   end
 
   -- Fail-closed actor verification.
   if not entry.allowedActorId or entry.allowedActorId == "" or cb.operatorId ~= entry.allowedActorId then
+    auditHelpers.approvalCallbackRejected("sender_mismatch")
     log.warn("lark card callback rejected", { reason = "sender_mismatch" })
     return {
       payload = buildToastAck("This approval belongs to another user", "warning"),
@@ -1928,19 +2270,19 @@ local function handleCardCallback(payloadObj)
   end
 
   if cb.chatId ~= entry.chatId or (entry.messageId ~= nil and cb.messageId ~= entry.messageId) then
+    auditHelpers.approvalCallbackRejected("route_mismatch")
     log.warn("lark card callback rejected", { reason = "route_mismatch" })
     return { payload = buildToastAck("Approval is no longer valid", "warning"), after = nil }
   end
 
   if not entry.actionIds[cb.actionId] then
+    auditHelpers.approvalCallbackRejected("unknown_action")
     log.warn("lark card callback rejected", { reason = "unknown_action" })
     return { payload = buildToastAck("Unknown approval action", "warning"), after = nil }
   end
 
   entry.settled = true
   entry.messageId = cb.messageId
-  cancelTimer(entry.timer)
-  entry.timer = nil
   pendingByToken[entry.token] = nil
   pendingByPromptId[entry.promptId] = nil
 
@@ -1998,8 +2340,8 @@ local function integerHeader(frame, key)
 end
 
 local function assembleFramePayload(frame)
-  local total = integerHeader(frame, HEADER_SUM)
-  local seq = integerHeader(frame, HEADER_SEQ)
+  local total = integerHeader(frame, C.HEADER_SUM)
+  local seq = integerHeader(frame, C.HEADER_SEQ)
   if total < 1 or seq < 0 or seq >= total then
     error(newFrameDecodeError("lark frame: fragment sequence outside bounds"), 0)
   end
@@ -2011,7 +2353,7 @@ local function assembleFramePayload(frame)
   local currentMs = monoNowMs()
   local expired = {}
   for key, bucket in pairs(fragments) do
-    if currentMs - bucket.updatedMs > FRAGMENT_EXPIRY_MS then
+    if currentMs - bucket.updatedMs > C.FRAGMENT_EXPIRY_MS then
       expired[#expired + 1] = key
     end
   end
@@ -2019,7 +2361,7 @@ local function assembleFramePayload(frame)
     fragments[key] = nil
   end
 
-  local msgId = requiredHeader(frame, HEADER_MESSAGE_ID)
+  local msgId = requiredHeader(frame, C.HEADER_MESSAGE_ID)
   local bucket = fragments[msgId]
   if not bucket then
     bucket = { total = total, updatedMs = currentMs, count = 0, parts = {} }
@@ -2059,7 +2401,7 @@ local function sendAckFrame(ws, frame, startMs, payloadBytes)
     headers[#headers + 1] = { key = h.key, value = h.value }
   end
   headers[#headers + 1] = {
-    key = HEADER_BIZ_RT,
+    key = C.HEADER_BIZ_RT,
     value = tostring(math.max(0, monoNowMs() - startMs)),
   }
   local ack = encodeFrame({
@@ -2093,97 +2435,77 @@ local function answerCardFrame(ws, frame, startMs, payloadObj)
 end
 
 local function handleBinaryFrame(ws, raw)
-  local decOk, frame = pcall(decodeFrame, raw)
-  if not decOk then
-    log.warn("lark frame decode error", { error = scrubSecrets(errMessage(frame)) })
-    return
-  end
+  -- 0.3 parity (F130 / transport.py:250-301): fail-close and raise FrameDecodeError
+  -- on bad protobuf, missing/duplicate required headers, unsupported method/type,
+  -- inconsistent chunk counts, or corrupted pong ClientConfig so the connection closes and reconnects.
+  local frame = decodeFrame(raw)
+  local kind = requiredHeader(frame, C.HEADER_TYPE)
 
-  local hdrOk, kind = pcall(requiredHeader, frame, HEADER_TYPE)
-  if not hdrOk then
-    log.warn("lark frame header error", { error = scrubSecrets(errMessage(kind)) })
-    return
-  end
-
-  if frame.method == CONTROL_METHOD then
-    if kind == MESSAGE_PING then
+  if frame.method == C.CONTROL_METHOD then
+    if kind == C.MESSAGE_PING then
       local pong = encodeFrame({
         seqId = frame.seqId,
         logId = frame.logId,
         service = frame.service,
-        method = CONTROL_METHOD,
-        headers = { { key = HEADER_TYPE, value = MESSAGE_PONG } },
+        method = C.CONTROL_METHOD,
+        headers = { { key = C.HEADER_TYPE, value = C.MESSAGE_PONG } },
         payload = frame.payload,
         logIdNew = frame.logIdNew,
       })
-      pcall(ws.send, ws, pong, true)
-    elseif kind == MESSAGE_PONG and type(frame.payload) == "string" and #frame.payload > 0 then
+      ws:send(pong, true)
+    elseif kind == C.MESSAGE_PONG and type(frame.payload) == "string" and #frame.payload > 0 then
       local cfgOk, cfg = pcall(json.decode, frame.payload)
-      if cfgOk then
-        if activeEndpoint then
-          activeEndpoint = {
-            url = activeEndpoint.url,
-            serviceId = activeEndpoint.serviceId,
-            deviceId = activeEndpoint.deviceId,
-            clientConfig = parseClientConfig(cfg, activeEndpoint.clientConfig),
-          }
-        end
-      else
-        log.warn("lark pong config decode error", {
-          error = scrubSecrets(errMessage(cfg)),
-        })
+      if not cfgOk or not isRecord(cfg) then
+        error(newFrameDecodeError("pong contains invalid client configuration"), 0)
+      end
+      if activeEndpoint then
+        activeEndpoint = {
+          url = activeEndpoint.url,
+          serviceId = activeEndpoint.serviceId,
+          deviceId = activeEndpoint.deviceId,
+          clientConfig = parseClientConfig(cfg, activeEndpoint.clientConfig),
+        }
       end
     end
     return
   end
 
-  if frame.method ~= DATA_METHOD then
-    log.warn("lark unsupported frame method", { method = frame.method })
-    return
+  if frame.method ~= C.DATA_METHOD then
+    error(newFrameDecodeError("frame method is unsupported"), 0)
   end
-  if kind ~= MESSAGE_EVENT and kind ~= MESSAGE_CARD then
-    log.warn("lark unsupported data frame type", { type = kind })
-    return
+  if kind ~= C.MESSAGE_EVENT and kind ~= C.MESSAGE_CARD then
+    error(newFrameDecodeError("data frame type is unsupported"), 0)
   end
 
   local startMs = monoNowMs()
-  local asmOk, fullBytes = pcall(assembleFramePayload, frame)
-  if not asmOk then
-    log.warn("lark fragment assembly error", { error = scrubSecrets(errMessage(fullBytes)) })
-    return
-  end
+  local fullBytes = assembleFramePayload(frame)
   if fullBytes == nil then
     return
   end
 
   local jsonOk, payloadObj = pcall(json.decode, fullBytes)
   if not jsonOk or not isRecord(payloadObj) then
-    pcall(sendAckFrame, ws, frame, startMs, statusAckBytes(500))
+    sendAckFrame(ws, frame, startMs, statusAckBytes(500))
     return
   end
 
   local eventType = (isRecord(payloadObj.header) and type(payloadObj.header.event_type) == "string")
       and payloadObj.header.event_type
     or nil
-  if kind == MESSAGE_CARD or (eventType ~= nil and CARD_EVENT_TYPES[eventType]) then
+  if kind == C.MESSAGE_CARD or (eventType ~= nil and C.CARD_EVENT_TYPES[eventType]) then
     task.fork(answerCardFrame, ws, frame, startMs, payloadObj)
     return
   end
 
-  -- Immediately ACK event frame before queuing work.
-  pcall(sendAckFrame, ws, frame, startMs, statusAckBytes(200))
-
-  local eventId = isRecord(payloadObj.header) and providerText(payloadObj.header.event_id) or nil
-  if eventId and isDuplicateEventId(eventId) then
-    return
-  end
+  -- Immediately ACK event frame before queuing work; event_id dedup is recorded only after emit succeeds (F131).
+  sendAckFrame(ws, frame, startMs, statusAckBytes(200))
   enqueueInboundEvent(payloadObj)
 end
 
 local function currentPingIntervalMs(ep)
   local cfg = (activeEndpoint and activeEndpoint.clientConfig) or (ep and ep.clientConfig)
-  local intervalSec = (cfg and cfg.pingInterval) or 120
-  return math.max(1000, math.ceil(intervalSec * 1000))
+  local intervalSec = (cfg and isFiniteNumber(cfg.pingInterval)) and cfg.pingInterval or 120
+  return math.max(1000, delayMsFromSeconds(intervalSec))
 end
 
 local function sendAppPing(ws, serviceId)
@@ -2191,18 +2513,62 @@ local function sendAppPing(ws, serviceId)
     seqId = 0,
     logId = 0,
     service = serviceId,
-    method = CONTROL_METHOD,
-    headers = { { key = HEADER_TYPE, value = MESSAGE_PING } },
+    method = C.CONTROL_METHOD,
+    headers = { { key = C.HEADER_TYPE, value = C.MESSAGE_PING } },
   })
   return pcall(ws.send, ws, ping, true)
 end
 
+function auditHelpers.connectionConnected()
+  if botIdentity then
+    auditHelpers.emit("channel.connection.connected", {
+      identity = {
+        id = botIdentity.id,
+        name = botIdentity.name ~= nil and botIdentity.name or json.null,
+      },
+    }, nil)
+  end
+  if emitFn then
+    emitFn({ type = "connected", identity = botIdentity, timestampMs = wallNowMs() })
+  end
+end
+
+function auditHelpers.connectionFailed(err, delayMs)
+  local safeMsg = scrubSecrets(errMessage(err))
+  local errKind = auditHelpers.transportErrorKind(err)
+  auditHelpers.emit("channel.connection.failed", {
+    retry_in_ms = delayMs ~= nil and delayMs or json.null,
+  }, {
+    kind = errKind,
+    message = safeMsg,
+  })
+  if emitFn then
+    local ev = {
+      type = "error",
+      error = safeMsg,
+      timestampMs = wallNowMs(),
+    }
+    if delayMs ~= nil then
+      ev.retryInMs = delayMs
+    end
+    emitFn(ev)
+  end
+end
+
 local function dialWebSocketOnce(timeoutMs)
   local ep = fetchWsEndpoint(timeoutMs)
-  local ws = wsClient.connect(ep.url, {
-    pingIntervalMs = WS_HEARTBEAT_INTERVAL_MS,
+  local ok, ws = pcall(wsClient.connect, ep.url, {
+    pingIntervalMs = C.WS_HEARTBEAT_INTERVAL_MS,
     timeoutMs = clampDelayMs(timeoutMs),
   })
+  if not ok then
+    local errStr = scrubSecrets(errMessage(ws))
+    local lower = string.lower(errStr)
+    if string.find(lower, "deadline exceeded", 1, true) or string.find(lower, "timeout", 1, true) then
+      error(newLarkTransportError("websocket", "TimeoutError"), 0)
+    end
+    error(newLarkTransportError("websocket", "ConnectionError", errStr), 0)
+  end
   return ws, ep
 end
 
@@ -2215,7 +2581,7 @@ local function runWebSocketReadLoop(gen, rawWs, ep)
     if now >= nextPingAt then
       local sendOk, sendErr = sendAppPing(ws, ep.serviceId)
       if not sendOk then
-        return "error", nil, errMessage(sendErr)
+        return "error", nil, newLarkTransportError("websocket", "send_error", scrubSecrets(errMessage(sendErr)))
       end
       nextPingAt = monoNowMs() + currentPingIntervalMs(ep)
     end
@@ -2223,12 +2589,18 @@ local function runWebSocketReadLoop(gen, rawWs, ep)
     local waitMs = clampDelayMs(math.max(100, nextPingAt - monoNowMs()))
     local recvOk, data, kind, a3, a4 = pcall(ws.recv, ws, waitMs)
     if not recvOk then
-      return "error", nil, errMessage(data)
+      return "error", nil, newLarkTransportError("websocket", "receive_error", scrubSecrets(errMessage(data)))
     end
 
     if data ~= nil then
       if kind == "binary" and type(data) == "string" then
-        handleBinaryFrame(ws, data)
+        local frameOk, frameErr = pcall(handleBinaryFrame, ws, data)
+        if not frameOk then
+          if isFrameDecodeError(frameErr) or isLarkTransportError(frameErr) or isLarkApiError(frameErr) then
+            return "error", nil, frameErr
+          end
+          return "error", nil, newLarkTransportError("websocket", "frame_error", scrubSecrets(errMessage(frameErr)))
+        end
         -- PONG may have updated clientConfig.pingInterval to a shorter interval.
         local updatedAt = monoNowMs() + currentPingIntervalMs(ep)
         if updatedAt < nextPingAt then
@@ -2237,46 +2609,55 @@ local function runWebSocketReadLoop(gen, rawWs, ep)
       end
     elseif kind == "timeout" then
       if stopping or wsGeneration ~= gen or wsHandle ~= ws then
-        return "closed", 1000, "disconnect"
+        return "closed", 1000, newLarkTransportError("websocket", "closed")
       end
       local sendOk, sendErr = sendAppPing(ws, ep.serviceId)
       if not sendOk then
-        return "error", nil, errMessage(sendErr)
+        return "error", nil, newLarkTransportError("websocket", "send_error", scrubSecrets(errMessage(sendErr)))
       end
       nextPingAt = monoNowMs() + currentPingIntervalMs(ep)
     elseif kind == "error" then
-      return "error", nil, type(a3) == "string" and a3 or "websocket error"
+      local detail = type(a3) == "string" and scrubSecrets(a3) or "receive_error"
+      return "error", nil, newLarkTransportError("websocket", "receive_error", detail)
     else
-      return "closed", a3, type(a4) == "string" and a4 or ""
+      return "closed", a3, newLarkTransportError("websocket", "closed", type(a4) == "string" and scrubSecrets(a4) or "")
     end
   end
 
-  return "closed", 1000, "disconnect"
+  return "closed", 1000, newLarkTransportError("websocket", "closed")
 end
 
-local function reconnectWebSocket(gen)
+local function reconnectWebSocket(gen, initialErr)
+  local lastErr = initialErr or newLarkTransportError("websocket", "closed")
+
   while not stopping and wsGeneration == gen do
     reconnectAttempts = reconnectAttempts + 1
     local cfg = (activeEndpoint and activeEndpoint.clientConfig) or parseClientConfig(nil)
-    if cfg.reconnectCount >= 0 and reconnectAttempts > cfg.reconnectCount then
-      local msg = "lark: reconnect limit reached"
-      log.error(msg, { reconnectCount = cfg.reconnectCount })
-      if emitFn then
-        emitFn({ type = "error", error = msg, timestampMs = wallNowMs() })
-      end
+    local exhausted = isFatalAuthError(lastErr)
+      or (cfg.reconnectCount >= 0 and reconnectAttempts > cfg.reconnectCount)
+    -- 0.3 parity (F130 / transport.py:179-188): exact server ClientConfig reconnect formula
+    -- random.uniform(0, ReconnectNonce) + ReconnectInterval with no artificial caps or overrides.
+    local delayMs = exhausted and nil or computeReconnectDelayMs(cfg)
+
+    auditHelpers.connectionFailed(lastErr, delayMs)
+    if delayMs == nil then
+      log.error("lark reconnect stopped", {
+        attempt = reconnectAttempts,
+        reconnectCount = cfg.reconnectCount,
+        error = scrubSecrets(errMessage(lastErr)),
+      })
       return nil, nil
     end
 
-    local cfgIntervalMs = math.max(1000, math.ceil((cfg.reconnectInterval or 120) * 1000))
-    local maxBackoffMs = math.max(30000, cfgIntervalMs)
-    local baseDelay = math.min(reconnectBackoffMs, cfgIntervalMs)
-    local nonceCapMs = math.min(math.max(0, math.ceil((cfg.reconnectNonce or 0) * 1000)), 5000)
-    local jitterMs = nonceCapMs > 0 and randomIntBelow(nonceCapMs) or 0
-    local delayMs = baseDelay + jitterMs
-    reconnectBackoffMs = math.min(reconnectBackoffMs * 2, maxBackoffMs)
+    log.warn("lark ws reconnecting", {
+      attempt = reconnectAttempts,
+      retryInMs = delayMs,
+      error = scrubSecrets(errMessage(lastErr)),
+    })
 
-    local waitOk = false
-    do
+    local waitOk = true
+    if delayMs > 0 then
+      waitOk = false
       local timer <close> = timers.create(clampDelayMs(delayMs))
       reconnectTimer = timer
       waitOk = pcall(timer.wait, timer)
@@ -2288,7 +2669,7 @@ local function reconnectWebSocket(gen)
       return nil, nil
     end
 
-    local openOk, ws, ep = pcall(dialWebSocketOnce, API_TIMEOUT_MS)
+    local openOk, ws, ep = pcall(dialWebSocketOnce, C.RECONNECT_ENDPOINT_TIMEOUT_MS)
     if openOk then
       if stopping or wsGeneration ~= gen then
         pcall(ws.close, ws, 1000, "disconnect")
@@ -2297,27 +2678,12 @@ local function reconnectWebSocket(gen)
       activeEndpoint = ep
       wsHandle = ws
       reconnectAttempts = 0
-      reconnectBackoffMs = 1000
-      if emitFn then
-        emitFn({ type = "connected", identity = botIdentity, timestampMs = wallNowMs() })
-      end
+      auditHelpers.connectionConnected()
       log.info("lark ws reconnected", { region = regionKey })
       return ws, ep
     end
 
-    local err = ws
-    local safeMsg = scrubSecrets(errMessage(err))
-    log.warn("lark reconnect failed", {
-      attempt = reconnectAttempts,
-      error = safeMsg,
-    })
-    if emitFn then
-      emitFn({ type = "error", error = safeMsg, timestampMs = wallNowMs() })
-    end
-    if isFatalAuthError(err) then
-      log.error("lark fatal auth error; stopping reconnect loop", { error = safeMsg })
-      return nil, nil
-    end
+    lastErr = ws
   end
   return nil, nil
 end
@@ -2327,7 +2693,7 @@ local function runWebSocketSupervisor(gen, initialWs, initialEp)
   local currentEp = initialEp
 
   while currentWs ~= nil do
-    local closeKind, closeCode, closeReason = runWebSocketReadLoop(gen, currentWs, currentEp)
+    local closeKind, closeCode, closeErr = runWebSocketReadLoop(gen, currentWs, currentEp)
     currentWs = nil
 
     if wsGeneration == gen then
@@ -2339,39 +2705,31 @@ local function runWebSocketSupervisor(gen, initialWs, initialEp)
       return
     end
 
-    if closeKind == "error" then
-      local safe = scrubSecrets(
-        (type(closeReason) == "string" and closeReason ~= "") and closeReason or "websocket error"
-      )
-      log.warn("lark ws error", { error = safe })
-      if emitFn then
-        emitFn({ type = "error", error = safe, timestampMs = wallNowMs() })
-      end
-    end
-
     if emitFn then
       emitFn({ type = "disconnected", timestampMs = wallNowMs() })
     end
     log.warn("lark ws closed, scheduling reconnect", {
+      kind = closeKind,
       code = closeCode,
-      reason = scrubSecrets(closeReason or ""),
+      error = scrubSecrets(errMessage(closeErr)),
     })
 
-    currentWs, currentEp = reconnectWebSocket(gen)
+    currentWs, currentEp = reconnectWebSocket(gen, closeErr)
   end
 end
 
-local function connectInitialWebSocket()
+local function connectInitialWebSocket(deadlineMs)
   wsGeneration = wsGeneration + 1
   local gen = wsGeneration
-  local deadlineMs = monoNowMs() + STARTUP_CONNECT_BUDGET_MS
 
   while true do
     local remaining = deadlineMs - monoNowMs()
     if remaining <= 0 then
-      error(newLarkTransportError("websocket", "TimeoutError", "initial connection timed out"), 0)
+      local timeoutErr = newLarkTransportError("websocket", "TimeoutError", "initial connection timed out")
+      auditHelpers.connectionFailed(timeoutErr, nil)
+      error(timeoutErr, 0)
     end
-    local ok, ws, ep = pcall(dialWebSocketOnce, math.min(remaining, API_TIMEOUT_MS))
+    local ok, ws, ep = pcall(dialWebSocketOnce, remaining)
     if ok then
       if stopping or wsGeneration ~= gen then
         pcall(ws.close, ws, 1000, "disconnect")
@@ -2380,98 +2738,159 @@ local function connectInitialWebSocket()
       activeEndpoint = ep
       wsHandle = ws
       reconnectAttempts = 0
-      reconnectBackoffMs = 1000
-      if emitFn then
-        emitFn({ type = "connected", identity = botIdentity, timestampMs = wallNowMs() })
-      end
+      auditHelpers.connectionConnected()
       task.fork(runWebSocketSupervisor, gen, ws, ep)
       return
     end
     local err = ws
-    if stopping or isLarkApiError(err) or isFrameDecodeError(err) or monoNowMs() + STARTUP_RETRY_MS >= deadlineMs then
+    local isTerminal = stopping
+      or isLarkApiError(err)
+      or isFrameDecodeError(err)
+      or (monoNowMs() + C.STARTUP_RETRY_MS >= deadlineMs)
+    local delayMs = isTerminal and nil or C.STARTUP_RETRY_MS
+    auditHelpers.connectionFailed(err, delayMs)
+    if delayMs == nil then
       error(err, 0)
     end
-    sleepMs(STARTUP_RETRY_MS)
+    sleepMs(delayMs)
   end
 end
 
 -- ---------------- Outbound Delivery Helpers ----------------
 
-local function sendSingleMessageWithRetry(opts)
+function deliveryCache.clear()
+  deliveryCache.byAttempt = {}
+  deliveryCache.byFingerprint = {}
+  deliveryCache.order = {}
+end
+
+function deliveryCache.release(state)
+  if not state then
+    return
+  end
+  if state.fingerprint and deliveryCache.byFingerprint[state.fingerprint] == state then
+    deliveryCache.byFingerprint[state.fingerprint] = nil
+  end
+  for aid in pairs(state.attemptIds) do
+    if deliveryCache.byAttempt[aid] == state then
+      deliveryCache.byAttempt[aid] = nil
+    end
+  end
+  state.released = true
+end
+
+function deliveryCache.prune(nowMs)
+  local kept = {}
+  for _, st in ipairs(deliveryCache.order) do
+    if not st.released and (nowMs - st.updatedMs) <= C.DELIVERY_CACHE_TTL_MS then
+      kept[#kept + 1] = st
+    else
+      deliveryCache.release(st)
+    end
+  end
+  while #kept > C.MAX_DELIVERY_CACHE do
+    local oldest = table.remove(kept, 1)
+    deliveryCache.release(oldest)
+  end
+  deliveryCache.order = kept
+end
+
+function deliveryCache.acquire(attemptId, fingerprint, resumeFrom)
+  local nowMs = monoNowMs()
+  deliveryCache.prune(nowMs)
+  local state = nil
+  if attemptId ~= "" then
+    state = deliveryCache.byAttempt[attemptId]
+  end
+  if not state and resumeFrom > 0 and fingerprint ~= "" then
+    state = deliveryCache.byFingerprint[fingerprint]
+  end
+  if not state then
+    state = {
+      fingerprint = fingerprint,
+      attemptIds = {},
+      anchor = nil,
+      mediaKeys = {},
+      partUuids = {},
+      updatedMs = nowMs,
+      released = false,
+    }
+    deliveryCache.order[#deliveryCache.order + 1] = state
+  else
+    state.updatedMs = nowMs
+  end
+  if attemptId ~= "" then
+    state.attemptIds[attemptId] = true
+    deliveryCache.byAttempt[attemptId] = state
+  end
+  if fingerprint ~= "" then
+    deliveryCache.byFingerprint[fingerprint] = state
+  end
+  return state
+end
+
+-- 0.3 parity (F31/F32 / channel.py:386-425): single outbound call honoring caller timeoutMs;
+-- core ChannelRetryPolicy owns the 3-attempt full-jitter retry loop.
+local function sendSingleMessage(opts)
   local anchor = opts.anchor
   local inThread = opts.inThread
   local parsed = opts.parsed
   local msgType = opts.msgType
   local content = opts.content
   local uuid = opts.uuid
+  local timeoutMs = opts.timeoutMs or C.OUTBOUND_DEFAULT_TIMEOUT_MS
 
-  local attempt = 0
-  while true do
-    local ok, res = pcall(function()
-      local apiRes
-      if anchor then
-        apiRes = larkRequest(
-          "message_reply",
-          "POST",
-          "/open-apis/im/v1/messages/" .. encodeComponentStrict(anchor) .. "/reply",
-          {
-            body = {
-              msg_type = msgType,
-              content = content,
-              reply_in_thread = inThread,
-              uuid = uuid,
-            },
-            timeoutMs = API_TIMEOUT_MS,
-          }
-        )
-      else
-        apiRes = larkRequest("message_create", "POST", "/open-apis/im/v1/messages", {
-          params = { receive_id_type = parsed.receiveIdType },
-          body = {
-            receive_id = parsed.receiveId,
-            msg_type = msgType,
-            content = content,
-            uuid = uuid,
-          },
-          timeoutMs = API_TIMEOUT_MS,
-        })
-      end
-      local data = isRecord(apiRes.data) and apiRes.data or nil
-      local messageId = data and providerText(data.message_id) or nil
-      if not messageId then
-        error(
-          newLarkApiError(anchor and "message_reply" or "message_create", {
-            httpStatus = 200,
-            providerCode = 0,
-            message = "provider response is missing message_id",
-          }),
-          0
-        )
-      end
-      local chatId = data and providerText(data.chat_id) or nil
-      if parsed.kind == "dm" and parsed.openId ~= "" and chatId then
-        task.fork(rememberDmChat, parsed.openId, chatId)
-      end
-      return { messageId = messageId, chatId = chatId }
-    end)
-
-    if ok then
-      return res
-    end
-    if isAmbiguousDeliveryError(res) and attempt < MAX_DELIVERY_RETRIES and not stopping then
-      attempt = attempt + 1
-      sleepMs(500 * attempt)
-    else
-      error(res, 0)
-    end
+  local apiRes
+  if anchor then
+    apiRes = larkRequest(
+      "message_reply",
+      "POST",
+      "/open-apis/im/v1/messages/" .. encodeComponentStrict(anchor) .. "/reply",
+      {
+        body = {
+          msg_type = msgType,
+          content = content,
+          reply_in_thread = inThread,
+          uuid = uuid,
+        },
+        timeoutMs = timeoutMs,
+      }
+    )
+  else
+    apiRes = larkRequest("message_create", "POST", "/open-apis/im/v1/messages", {
+      params = { receive_id_type = parsed.receiveIdType },
+      body = {
+        receive_id = parsed.receiveId,
+        msg_type = msgType,
+        content = content,
+        uuid = uuid,
+      },
+      timeoutMs = timeoutMs,
+    })
   end
+  local data = isRecord(apiRes.data) and apiRes.data or nil
+  local messageId = data and providerText(data.message_id) or nil
+  if not messageId then
+    error(
+      newLarkApiError(anchor and "message_reply" or "message_create", {
+        httpStatus = 200,
+        providerCode = 0,
+        message = "provider response is missing message_id",
+      }),
+      0
+    )
+  end
+  local chatId = data and providerText(data.chat_id) or nil
+  if parsed.kind == "dm" and parsed.openId ~= "" and chatId then
+    task.fork(rememberDmChat, parsed.openId, chatId)
+  end
+  return { messageId = messageId, chatId = chatId }
 end
 
-local function uploadAttachmentWithRetry(prepared)
+local function uploadAttachment(prepared, timeoutMs)
   local tokenRetried = false
   local forceRefresh = false
-  local rateLimitAttempt = 0
-  local transientAttempt = 0
+  local effectiveTimeoutMs = timeoutMs or C.OUTBOUND_DEFAULT_TIMEOUT_MS
 
   while true do
     local token = getTenantToken(forceRefresh)
@@ -2493,74 +2912,64 @@ local function uploadAttachmentWithRetry(prepared)
         or { file_type = prepared.fileType, file_name = prepared.filename },
       filename = prepared.filename,
       contentType = prepared.contentType,
-      timeoutMs = MEDIA_TIMEOUT_MS,
+      timeoutMs = effectiveTimeoutMs,
     })
 
     if not upOk then
-      local transportErr = newLarkTransportError(methodName, "UploadError", scrubSecrets(errMessage(up)))
-      if transientAttempt < MAX_DELIVERY_RETRIES and not stopping then
-        transientAttempt = transientAttempt + 1
-        sleepMs(500 * transientAttempt)
-      else
-        error(transportErr, 0)
+      local errStr = scrubSecrets(errMessage(up))
+      local lower = string.lower(errStr)
+      if string.find(lower, "deadline exceeded", 1, true) or string.find(lower, "timeout", 1, true) then
+        error(newLarkTransportError(methodName, "TimeoutError"), 0)
       end
+      error(newLarkTransportError(methodName, "UploadError", errStr), 0)
+    end
+
+    local upJson = nil
+    if type(up.body) == "string" and up.body ~= "" then
+      local decOk, dec = pcall(json.decode, up.body)
+      if decOk then
+        upJson = dec
+      end
+    end
+
+    local providerCode = (isRecord(upJson) and isIntegerNumber(upJson.code))
+        and (math.tointeger(upJson.code) or math.floor(upJson.code))
+      or nil
+    local providerMsg = scrubSecrets(
+      (isRecord(upJson) and type(upJson.msg) == "string" and upJson.msg ~= "") and upJson.msg
+        or (type(up.body) == "string" and up.body ~= "" and string.sub(up.body, 1, 120))
+        or ("HTTP " .. tostring(up.status))
+    )
+
+    if up.status >= 200 and up.status < 300 and providerCode == 0 then
+      local keyField = isImage and "image_key" or "file_key"
+      local key = (isRecord(upJson.data)) and providerText(upJson.data[keyField]) or nil
+      if not key then
+        error(
+          newLarkApiError(methodName, {
+            httpStatus = up.status,
+            providerCode = 0,
+            message = "provider response is missing " .. keyField,
+          }),
+          0
+        )
+      end
+      return key
+    end
+
+    local apiErr = newLarkApiError(methodName, {
+      httpStatus = up.status,
+      providerCode = providerCode,
+      message = providerMsg,
+      retryAfterMs = parseRetryAfterMs(type(up.headers) == "table" and up.headers["retry-after"] or nil),
+    })
+
+    if isTokenInvalidError(apiErr) and not tokenRetried then
+      invalidateTenantToken(token)
+      tokenRetried = true
+      forceRefresh = true
     else
-      local upJson = nil
-      if type(up.body) == "string" and up.body ~= "" then
-        local decOk, dec = pcall(json.decode, up.body)
-        if decOk then
-          upJson = dec
-        end
-      end
-
-      local providerCode = (isRecord(upJson) and isIntegerNumber(upJson.code))
-          and (math.tointeger(upJson.code) or math.floor(upJson.code))
-        or nil
-      local providerMsg = scrubSecrets(
-        (isRecord(upJson) and type(upJson.msg) == "string" and upJson.msg ~= "") and upJson.msg
-          or (type(up.body) == "string" and up.body ~= "" and string.sub(up.body, 1, 120))
-          or ("HTTP " .. tostring(up.status))
-      )
-
-      if up.status >= 200 and up.status < 300 and providerCode == 0 then
-        local keyField = isImage and "image_key" or "file_key"
-        local key = (isRecord(upJson.data)) and providerText(upJson.data[keyField]) or nil
-        if not key then
-          error(
-            newLarkApiError(methodName, {
-              httpStatus = up.status,
-              providerCode = 0,
-              message = "provider response is missing " .. keyField,
-            }),
-            0
-          )
-        end
-        return key
-      end
-
-      local apiErr = newLarkApiError(methodName, {
-        httpStatus = up.status,
-        providerCode = providerCode,
-        message = providerMsg,
-        retryAfterMs = parseRetryAfterMs(type(up.headers) == "table" and up.headers["retry-after"] or nil),
-      })
-
-      if isTokenInvalidError(apiErr) and not tokenRetried then
-        invalidateTenantToken(token)
-        tokenRetried = true
-        forceRefresh = true
-      elseif isRateLimitError(apiErr) and rateLimitAttempt < MAX_RATE_LIMIT_RETRIES and not stopping then
-        local delay = (apiErr.retryAfterMs and apiErr.retryAfterMs > 0)
-            and apiErr.retryAfterMs
-          or math.min(1000 * (1 << rateLimitAttempt), 15000)
-        rateLimitAttempt = rateLimitAttempt + 1
-        sleepMs(delay)
-      elseif apiErr.httpStatus >= 500 and transientAttempt < MAX_DELIVERY_RETRIES and not stopping then
-        transientAttempt = transientAttempt + 1
-        sleepMs(500 * transientAttempt)
-      else
-        error(apiErr, 0)
-      end
+      error(apiErr, 0)
     end
   end
 end
@@ -2584,28 +2993,24 @@ local function resetRuntimeState()
     tokenRefreshToken = nil
     task.multi_wakeup(oldTok, false, "lark: channel disconnected")
   end
-  for _, entry in pairs(pendingByToken) do
-    cancelTimer(entry.timer)
-    entry.timer = nil
-  end
   activeEndpoint = nil
-  reconnectBackoffMs = 1000
   reconnectAttempts = 0
   wsGeneration = wsGeneration + 1
   cachedToken = ""
   tokenRefreshAt = 0
   botIdentity = nil
   fragments = {}
-  resetDedup()
+  dedup.reset()
   senderNameCache = {}
   groupNameCache = {}
+  groupPlaceholders = {}
   dmChatIds = {}
   topicRoots = {}
+  deliveryCache.clear()
   pendingByToken = {}
   pendingByPromptId = {}
   activeCardTasks = {}
-  reactionState.seen = {}
-  reactionState.order = {}
+  activeReadMarkers = {}
 end
 
 local function waitTrackersWithBudget(trackers, budgetMs)
@@ -2648,19 +3053,23 @@ local function connect(_ctx, config, emit)
   end
   registerSecret(appSecret)
 
-  local resolved = resolveRegionAndDomain(cfg)
+  local resolved = resolveRegion(cfg)
   apiBase = resolved.apiBase
   regionKey = resolved.regionKey
   emitFn = emit
   stopping = false
 
+  -- 0.3 parity (F130 / __init__.py:80, channel.py:187-225): share one 60s total startup
+  -- budget across get_bot_info and initial WebSocket connection.
+  local startupDeadlineMs = monoNowMs() + C.STARTUP_TIMEOUT_MS
+
   local ok, err = pcall(function()
     local info = larkRequest("bot_info", "GET", "/open-apis/bot/v3/info", {
-      timeoutMs = API_TIMEOUT_MS,
+      timeoutMs = C.STARTUP_TIMEOUT_MS,
     })
     botIdentity = parseBotInfo(info)
     startEventWorker()
-    connectInitialWebSocket()
+    connectInitialWebSocket(startupDeadlineMs)
   end)
   if not ok then
     stopping = true
@@ -2672,46 +3081,120 @@ end
 
 local function send(request, onDelivery)
   if not botIdentity or stopping then
-    return { status = "failed", retryable = false, error = "lark: channel is not connected" }
+    return {
+      status = "failed",
+      retryable = false,
+      errorKind = "unavailable",
+      error = "lark: channel is not connected",
+    }
   end
   local req = type(request) == "table" and request or {}
   local parseOk, parsed = pcall(parseTarget, req.target)
   if not parseOk then
-    return { status = "failed", retryable = false, error = scrubSecrets(errMessage(parsed)) }
+    return {
+      status = "failed",
+      retryable = false,
+      errorKind = "rejected",
+      error = scrubSecrets(errMessage(parsed)),
+    }
   end
   if parsed.botId and parsed.botId ~= "" and parsed.botId ~= botIdentity.id then
-    return { status = "failed", retryable = false, error = "lark: outbound route belongs to another bot" }
+    return {
+      status = "failed",
+      retryable = false,
+      errorKind = "rejected",
+      error = "lark: outbound route belongs to another bot",
+    }
   end
   local inThread = parsed.threadId ~= nil and parsed.threadId ~= ""
-  local anchor = providerMessageAnchor(req.replyToId)
-  if not anchor and inThread then
-    anchor = getTopicRoot(parsed.threadId)
-  end
-  if inThread and not anchor then
-    return { status = "failed", retryable = false, error = "lark: topic delivery requires a reply anchor" }
-  end
 
   local body = (not isNull(req.body)) and tostring(req.body) or ""
-  local chunks = trim(body) ~= "" and splitMarkdown(body, { limit = MAX_MARKDOWN_CODEPOINTS }) or {}
-
-  local attIds = type(req.attachmentIds) == "table" and req.attachmentIds or {}
-  if #chunks == 0 and #attIds == 0 then
-    return { status = "failed", retryable = false, error = "lark: outbound message must not be empty" }
+  local splitOk, chunks = pcall(function()
+    return trim(body) ~= "" and splitMarkdown(body, { limit = MAX_MARKDOWN_CODEPOINTS }) or {}
+  end)
+  if not splitOk then
+    return {
+      status = "failed",
+      retryable = false,
+      errorKind = "rejected",
+      error = scrubSecrets(errMessage(chunks)),
+    }
   end
 
-  -- Preflight-validate all attachments before sending any message part.
+  local rawReqAttachments = type(req.attachments) == "table" and req.attachments or {}
+  local expectedById = {}
+  for _, item in ipairs(rawReqAttachments) do
+    if isRecord(item) and type(item.attachmentId) == "string" and item.attachmentId ~= "" then
+      expectedById[item.attachmentId] = item
+    end
+  end
+
+  local attIds = {}
+  if type(req.attachmentIds) == "table" and #req.attachmentIds > 0 then
+    for _, attId in ipairs(req.attachmentIds) do
+      attIds[#attIds + 1] = attId
+    end
+  elseif #rawReqAttachments > 0 then
+    for _, item in ipairs(rawReqAttachments) do
+      if isRecord(item) and type(item.attachmentId) == "string" and item.attachmentId ~= "" then
+        attIds[#attIds + 1] = item.attachmentId
+      end
+    end
+  end
+
+  if #chunks == 0 and #attIds == 0 then
+    return {
+      status = "failed",
+      retryable = false,
+      errorKind = "rejected",
+      error = "lark: outbound message must not be empty",
+    }
+  end
+
+  -- Preflight-validate all attachments before sending any message part (F19: verify size & sha256).
   local preparedAttachments = {}
-  for _, attId in ipairs(attIds) do
+  for idx, attId in ipairs(attIds) do
     if not attachmentsMod then
-      return { status = "failed", retryable = false, error = "lark: attachments permission not granted" }
+      return {
+        status = "failed",
+        retryable = false,
+        errorKind = "rejected",
+        error = "lark: attachments permission not granted",
+      }
     end
     local statOk, meta = pcall(attachmentsMod.stat, attId)
     if not statOk then
-      return { status = "failed", retryable = false, error = scrubSecrets(errMessage(meta)) }
+      return {
+        status = "failed",
+        retryable = false,
+        errorKind = "rejected",
+        error = scrubSecrets(errMessage(meta)),
+      }
     end
-    local valOk, prepared = pcall(validateAttachmentMeta, attId, meta)
+    local expected = expectedById[attId] or rawReqAttachments[idx]
+    local statMeta = meta
+    if isRecord(expected) and type(expected.sha256) == "string" and trim(expected.sha256) ~= "" then
+      local hasDigest = isRecord(statMeta) and type(statMeta.sha256) == "string" and trim(statMeta.sha256) ~= ""
+      if not hasDigest and attachmentsMod.hash then
+        local hashOk, digest = pcall(attachmentsMod.hash, attId, "sha256")
+        if hashOk and type(digest) == "string" and digest ~= "" then
+          local copied = {}
+          for k, v in pairs(statMeta) do
+            copied[k] = v
+          end
+          copied.sha256 = digest
+          statMeta = copied
+        end
+      end
+    end
+    local valOk, prepared = pcall(validateAttachmentMeta, attId, statMeta, expected)
     if not valOk then
-      return { status = "failed", retryable = false, error = scrubSecrets(errMessage(prepared)) }
+      return {
+        status = "failed",
+        retryable = false,
+        errorKind = "rejected",
+        error = scrubSecrets(errMessage(prepared)),
+      }
     end
     preparedAttachments[#preparedAttachments + 1] = prepared
   end
@@ -2721,7 +3204,41 @@ local function send(request, onDelivery)
   if resumeFrom < 0 then
     resumeFrom = 0
   end
+  local attemptId = type(req.attemptId) == "string" and trim(req.attemptId) or ""
+  local sendTimeoutMs = C.OUTBOUND_DEFAULT_TIMEOUT_MS
+  if isFiniteNumber(req.timeoutMs) and req.timeoutMs > 0 then
+    sendTimeoutMs = clampDelayMs(req.timeoutMs)
+  end
+
+  local fingerprint = crypto.sha256(json.encode({
+    target = tostring(req.target or ""),
+    replyToId = tostring(req.replyToId or ""),
+    body = body,
+    attachmentIds = json.array(attIds),
+  }))
+  local deliveryState = deliveryCache.acquire(attemptId, fingerprint, resumeFrom)
+
+  local anchor = nil
+  if inThread and resumeFrom > 0 and deliveryState.anchor then
+    anchor = deliveryState.anchor
+  else
+    anchor = providerMessageAnchor(req.replyToId)
+    if not anchor and inThread then
+      anchor = getTopicRoot(parsed.threadId)
+    end
+  end
+  if inThread and not anchor then
+    deliveryCache.release(deliveryState)
+    return {
+      status = "failed",
+      retryable = false,
+      errorKind = "rejected",
+      error = "lark: topic delivery requires a reply anchor",
+    }
+  end
+
   local sentIds = {}
+  local lastMessageType = nil
 
   local function emitDeliveredPart(part)
     if not deliveryCb then
@@ -2733,41 +3250,75 @@ local function send(request, onDelivery)
     end
   end
 
-  local function sendFailureResult(partIdx, err, beforeSend)
+  local function partUuidFor(partIdx)
+    local cached = deliveryState.partUuids[partIdx]
+    if cached and cached ~= "" then
+      return cached
+    end
+    local id = deterministicUuid(attemptId, partIdx)
+    deliveryState.partUuids[partIdx] = id
+    return id
+  end
+
+  local function sendFailureResult(partIdx, err, beforeSend, msgType)
     local safeErr = scrubSecrets(errMessage(err))
     local hasPrior = #sentIds > 0 or resumeFrom > 0
-    if not beforeSend and isAmbiguousDeliveryError(err) then
-      if hasPrior then
-        return { status = "partial", ids = json.array(sentIds), retryable = false, error = safeErr }
+    local classified = classifyChannelError(err)
+    local receipt = msgType and { message_type = msgType } or nil
+
+    -- 0.3 parity (F30 / sending.py:217-229): genuinely unknown delivery outcome ALWAYS
+    -- takes precedence over partial, even when earlier parts succeeded.
+    if not beforeSend and classified.ambiguous then
+      deliveryCache.release(deliveryState)
+      local out = {
+        status = "unknown",
+        ids = json.array(sentIds),
+        error = safeErr,
+        errorKind = classified.errorKind,
+      }
+      if receipt then
+        out.receipt = receipt
       end
-      return { status = "unknown", ids = json.array(sentIds), error = safeErr }
+      return out
     end
-    local retryable = isRateLimitError(err)
-      or (beforeSend and (outboundMod.isLarkTransportError(err) or (isLarkApiError(err) and (err.httpStatus or 0) >= 500)))
-    local retryAfterMs = isLarkApiError(err) and (err.retryAfterMs or 0) or 0
+
+    local retryable = classified.retryable
+    if not retryable then
+      deliveryCache.release(deliveryState)
+    end
+
     if hasPrior then
       local out = {
         status = "partial",
         ids = json.array(sentIds),
         retryable = retryable,
         error = safeErr,
+        errorKind = classified.errorKind,
       }
-      if retryAfterMs > 0 then
-        out.retryAfterMs = retryAfterMs
+      if classified.retryAfterMs > 0 then
+        out.retryAfterMs = classified.retryAfterMs
       end
       if retryable then
         out.nextPartIndex = partIdx
       end
+      if receipt then
+        out.receipt = receipt
+      end
       return out
     end
+
     local out = {
       status = "failed",
       ids = json.array(sentIds),
       retryable = retryable,
       error = safeErr,
+      errorKind = classified.errorKind,
     }
-    if retryAfterMs > 0 then
-      out.retryAfterMs = retryAfterMs
+    if classified.retryAfterMs > 0 then
+      out.retryAfterMs = classified.retryAfterMs
+    end
+    if receipt then
+      out.receipt = receipt
     end
     return out
   end
@@ -2777,70 +3328,93 @@ local function send(request, onDelivery)
     for _, chunk in ipairs(chunks) do
       if partIdx >= resumeFrom then
         local partAnchor = (inThread or partIdx == 0) and anchor or nil
-        local uuid = generateUuid()
-        local sendOk, sent = pcall(sendSingleMessageWithRetry, {
+        local uuid = partUuidFor(partIdx)
+        local sendOk, sent = pcall(sendSingleMessage, {
           anchor = partAnchor,
           inThread = inThread,
           parsed = parsed,
           msgType = "post",
           content = markdownPostContent(chunk),
           uuid = uuid,
+          timeoutMs = sendTimeoutMs,
         })
         if not sendOk then
-          return sendFailureResult(partIdx, sent, false)
+          return sendFailureResult(partIdx, sent, false, "post")
         end
         sentIds[#sentIds + 1] = sent.messageId
+        lastMessageType = "post"
         emitDeliveredPart({
           index = partIdx,
           id = sent.messageId,
           providerMsgId = sent.messageId,
           status = "sent",
           body = chunk,
+          receipt = { message_type = "post" },
         })
         -- In a thread/topic chain every part onto the previous sent message; otherwise reply only once.
         anchor = inThread and sent.messageId or nil
+        if inThread then
+          deliveryState.anchor = anchor
+        end
       end
       partIdx = partIdx + 1
     end
 
     for _, prepared in ipairs(preparedAttachments) do
       if partIdx >= resumeFrom then
-        local upOk, mediaKey = pcall(uploadAttachmentWithRetry, prepared)
-        if not upOk then
-          return sendFailureResult(partIdx, mediaKey, true)
+        local mediaKey = deliveryState.mediaKeys[prepared.attachmentId]
+        if not mediaKey then
+          local upOk, uploadedKey = pcall(uploadAttachment, prepared, sendTimeoutMs)
+          if not upOk then
+            return sendFailureResult(partIdx, uploadedKey, true, prepared.msgType)
+          end
+          mediaKey = uploadedKey
+          deliveryState.mediaKeys[prepared.attachmentId] = mediaKey
         end
 
         local partAnchor = (inThread or partIdx == 0) and anchor or nil
         local keyField = prepared.msgType == "image" and "image_key" or "file_key"
-        local uuid = generateUuid()
-        local sendOk, sent = pcall(sendSingleMessageWithRetry, {
+        local uuid = partUuidFor(partIdx)
+        local sendOk, sent = pcall(sendSingleMessage, {
           anchor = partAnchor,
           inThread = inThread,
           parsed = parsed,
           msgType = prepared.msgType,
           content = json.encode({ [keyField] = mediaKey }),
           uuid = uuid,
+          timeoutMs = sendTimeoutMs,
         })
         if not sendOk then
-          return sendFailureResult(partIdx, sent, false)
+          return sendFailureResult(partIdx, sent, false, prepared.msgType)
         end
         sentIds[#sentIds + 1] = sent.messageId
+        lastMessageType = prepared.msgType
         emitDeliveredPart({
           index = partIdx,
           id = sent.messageId,
           providerMsgId = sent.messageId,
           status = "sent",
           attachmentPaths = json.array({ prepared.filename }),
+          receipt = { message_type = prepared.msgType },
         })
         anchor = inThread and sent.messageId or nil
+        if inThread then
+          deliveryState.anchor = anchor
+        end
       end
       partIdx = partIdx + 1
     end
 
-    return { status = "sent", ids = json.array(sentIds) }
+    deliveryCache.release(deliveryState)
+    local finalRes = { status = "sent", ids = json.array(sentIds) }
+    if lastMessageType then
+      finalRes.receipt = { message_type = lastMessageType }
+    end
+    return finalRes
   end)
 
   if not ok then
+    deliveryCache.release(deliveryState)
     if type(result) == "table" and result.__deliveryCallbackErr then
       error(result.err, 0)
     end
@@ -2854,24 +3428,30 @@ local function onTurnEvent(event)
     return
   end
   local evType = type(event.type) == "string" and event.type or ""
+  local sessionId = type(event.sessionId) == "string" and event.sessionId or ""
+  local turnId = type(event.turnId) == "string" and event.turnId or ""
+  local targetKey = type(event.target) == "string" and event.target or ""
+  if targetKey == "" and type(event.providerThreadId) == "string" then
+    targetKey = event.providerThreadId
+  end
+  -- 0.3 parity (F131 / channel.py:262-276): dedup per (sessionId, turnId, target) and clear on terminal events.
+  local dedupKey = sessionId .. "\0" .. turnId .. "\0" .. targetKey
   if evType == "turn_completed" or evType == "turn_failed" or evType == "turn_cancelled" then
+    activeReadMarkers[dedupKey] = nil
     return
   end
-  local messageId = providerMessageAnchor(event.messageId)
+  local messageId = providerMessageAnchor(event.replyToId) or providerMessageAnchor(event.messageId)
   if not messageId then
     return
   end
-  if reactionState.seen[messageId] then
+  if sessionId == "" and turnId == "" then
+    dedupKey = dedupKey .. "\0" .. messageId
+  end
+  if activeReadMarkers[dedupKey] then
     return
   end
-  reactionState.seen[messageId] = true
-  reactionState.order[#reactionState.order + 1] = messageId
-  if #reactionState.order > reactionState.max then
-    local oldest = table.remove(reactionState.order, 1)
-    if oldest then
-      reactionState.seen[oldest] = nil
-    end
-  end
+  activeReadMarkers[dedupKey] = true
+
   -- 0.3 parity: emit read-marker reaction asynchronously so turn events never block the actor.
   task.fork(function()
     if stopping or not botIdentity then
@@ -2883,16 +3463,22 @@ local function onTurnEvent(event)
       "POST",
       "/open-apis/im/v1/messages/" .. encodeComponentStrict(messageId) .. "/reactions",
       {
-        body = { reaction_type = { emoji_type = READ_MARKER_EMOJI } },
-        timeoutMs = CALL_TIMEOUT_MS,
-        maxRateLimitRetries = 1,
+        body = { reaction_type = { emoji_type = C.READ_MARKER_EMOJI } },
+        timeoutMs = C.CALL_TIMEOUT_MS,
       }
     )
     if not ok then
+      local safeErr = scrubSecrets(errMessage(err))
+      auditHelpers.emit("channel.reaction.failed", {
+        emoji_type = C.READ_MARKER_EMOJI,
+      }, {
+        kind = auditHelpers.errorClassName(err),
+        message = safeErr,
+      })
       log.warn("lark read-marker reaction failed", {
         messageId = messageId,
-        emoji = READ_MARKER_EMOJI,
-        error = scrubSecrets(errMessage(err)),
+        emoji = C.READ_MARKER_EMOJI,
+        error = safeErr,
       })
     end
   end)
@@ -2909,6 +3495,17 @@ local function promptInteraction(prompt)
   end
   if pendingByPromptId[promptId] then
     error("lark: approval prompt " .. promptId .. " is already pending", 0)
+  end
+
+  -- 0.3 parity (F132 / approval.py:80-118): honor caller timeoutMs for card delivery,
+  -- and do not spawn a plugin-side silent timeout timer after sending.
+  local promptTimeoutMs = C.API_TIMEOUT_MS
+  if not isNull(p.timeoutMs) then
+    local rawTimeout = tonumber(p.timeoutMs)
+    if not isFiniteNumber(rawTimeout) or rawTimeout <= 0 then
+      error("lark: approval card delivery timed out", 0)
+    end
+    promptTimeoutMs = clampDelayMs(rawTimeout)
   end
 
   local parsed = parseTarget(p.target)
@@ -2962,20 +3559,20 @@ local function promptInteraction(prompt)
     chatId = initialChatId,
     messageId = nil,
     settled = false,
-    timer = nil,
   }
 
   pendingByToken[token] = entry
   pendingByPromptId[promptId] = entry
 
   local content = json.encode(buildApprovalCard(entry, nil))
-  local sendOk, sent = pcall(sendSingleMessageWithRetry, {
+  local sendOk, sent = pcall(sendSingleMessage, {
     anchor = anchor,
     inThread = inThread,
     parsed = parsed,
     msgType = "interactive",
     content = content,
     uuid = token,
+    timeoutMs = promptTimeoutMs,
   })
   if not sendOk then
     pendingByToken[token] = nil
@@ -2985,16 +3582,6 @@ local function promptInteraction(prompt)
   entry.messageId = sent.messageId
   if sent.chatId then
     entry.chatId = sent.chatId
-  end
-
-  local timeoutMs = tonumber(p.timeoutMs)
-  if isFiniteNumber(timeoutMs) and timeoutMs > 0 and not entry.settled then
-    entry.timer = task.timeout(
-      clampDelayMs(timeoutMs),
-      closePendingPrompt,
-      entry,
-      "Action rejected: approval timed out"
-    )
   end
 end
 
@@ -3007,17 +3594,10 @@ local function cancelInteraction(promptId, reason)
   if not entry or entry.settled then
     return
   end
-  local cleanReason = not isNull(reason) and trim(reason) or ""
-  local reasonLabels = {
-    turn_ended = "Action rejected: the turn ended before approval completed",
-    timeout = "Action rejected: approval timed out",
-    session_closed = "Action rejected: the agent session closed",
-    channel_stopped = "Action rejected: the Lark channel stopped",
-    cancelled = "Action rejected: the approval request was cancelled",
-    canceled = "Action rejected: the approval request was cancelled",
-  }
-  local feedback = reasonLabels[string.lower(cleanReason)]
-    or (cleanReason ~= "" and ("Action rejected: " .. cleanReason) or "Action rejected: the approval request was cancelled")
+  local cleanReason = not isNull(reason) and string.lower(trim(reason)) or ""
+  local feedback = cleanReason == "channel_stopped"
+      and "Action rejected: the Lark channel stopped"
+    or "Action rejected: the approval request was cancelled"
   closePendingPrompt(entry, feedback)
 end
 
@@ -3031,7 +3611,7 @@ local function resolveDM(query, contact)
     if string.sub(contactId, 1, 3) == "ou_" then
       return "dm:" .. contactId
     end
-    local cachedByContactId = providerText(kvGet(KV_DM_HANDLE_PREFIX .. string.lower(contactId)))
+    local cachedByContactId = providerText(kvGet(C.KV_DM_HANDLE_PREFIX .. string.lower(contactId)))
     if cachedByContactId then
       return "dm:" .. cachedByContactId
     end
@@ -3062,7 +3642,7 @@ local function resolveDM(query, contact)
   for _, cand in ipairs(candidates) do
     local clean = providerText(cand)
     if clean then
-      local cached = providerText(kvGet(KV_DM_HANDLE_PREFIX .. string.lower(clean)))
+      local cached = providerText(kvGet(C.KV_DM_HANDLE_PREFIX .. string.lower(clean)))
       if cached then
         return "dm:" .. cached
       end
@@ -3100,7 +3680,7 @@ local function disconnect()
         task.multi_wakeup(tracker.token)
       end)
     end
-    waitTrackersWithBudget(closeTrackers, DISCONNECT_CLOSE_BUDGET_MS)
+    waitTrackersWithBudget(closeTrackers, C.DISCONNECT_CLOSE_BUDGET_MS)
   end
 
   local remainingCardTrackers = {}
@@ -3129,6 +3709,7 @@ end
 return {
   connect = connect,
   send = send,
+  downloadAttachment = downloadAttachment,
   disconnect = disconnect,
   onTurnEvent = onTurnEvent,
   promptInteraction = promptInteraction,

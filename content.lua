@@ -216,10 +216,10 @@ local function decodeContent(content)
     return {}, true
   end
   local ok, decoded = pcall(json.decode, content)
-  if ok and isRecord(decoded) then
-    return decoded, false
+  if not ok then
+    return {}, true
   end
-  return {}, true
+  return decoded, not isRecord(decoded)
 end
 
 local function replaceLiteral(str, needle, replacement)
@@ -518,7 +518,7 @@ local function projectContent(messageType, content, opts)
 
   if messageType == "text" then
     local text = isRecord(value) and value.text or nil
-    if contentError or type(text) ~= "string" then
+    if type(text) ~= "string" then
       return {
         messageType = "text",
         body = "[invalid lark content: text]",
@@ -531,48 +531,30 @@ local function projectContent(messageType, content, opts)
       messageType = "text",
       body = trim(replaceMentions(text, mentions, botOpenId, state)),
       resources = jsonArray({}),
-      contentError = false,
+      contentError = contentError,
       mentionedBot = state.mentionedBot,
     }
   end
 
   if messageType == "post" then
-    if contentError then
-      return {
-        messageType = "post",
-        body = "[invalid lark content: post]",
-        resources = jsonArray({}),
-        contentError = true,
-        mentionedBot = state.mentionedBot,
-      }
-    end
     local body = trim(renderPost(selectPostLocale(value), state))
     return {
       messageType = "post",
       body = body ~= "" and body or "[lark post]",
       resources = uniqueResources(state.resources),
-      contentError = false,
+      contentError = contentError,
       mentionedBot = state.mentionedBot,
     }
   end
 
   if RESOURCE_TYPES[messageType] or messageType == "video" then
-    if contentError then
-      return {
-        messageType = messageType,
-        body = "[invalid lark content: " .. messageType .. "]",
-        resources = jsonArray({}),
-        contentError = true,
-        mentionedBot = state.mentionedBot,
-      }
-    end
     local resType = messageType == "video" and "media" or messageType
     local resource = extractResource(value, resType)
     return {
       messageType = messageType,
       body = resource.placeholder,
       resources = jsonArray({ resource }),
-      contentError = false,
+      contentError = contentError,
       mentionedBot = state.mentionedBot,
     }
   end

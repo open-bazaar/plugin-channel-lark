@@ -87,7 +87,7 @@ func copyFixtureAttachment(t *testing.T, homeDir, agentID string) []byte {
 	return raw
 }
 
-func writeLarkConfig(t *testing.T, homeDir, agentID, appID, appSecret, appSecretEnv, domain string) {
+func writeLarkConfig(t *testing.T, homeDir, agentID, appID, appSecret, appSecretEnv string) {
 	t.Helper()
 	opts := map[string]any{"appId": appID}
 	if appSecret != "" {
@@ -95,9 +95,6 @@ func writeLarkConfig(t *testing.T, homeDir, agentID, appID, appSecret, appSecret
 	}
 	if appSecretEnv != "" {
 		opts["appSecretEnv"] = appSecretEnv
-	}
-	if domain != "" {
-		opts["domain"] = domain
 	}
 	if err := bcnacceptance.WriteChannelNodeConfig(homeDir, agentID, "Lark Test", "channel-lark", opts); err != nil {
 		t.Fatal(err)

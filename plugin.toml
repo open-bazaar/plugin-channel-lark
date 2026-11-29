@@ -12,6 +12,7 @@ capabilities = [
   "interactive_prompt",
   "dm_resolve",
   "conversation_key",
+  "lazy_attachments",
 ]
 
 [permissions]
@@ -32,28 +33,65 @@ required = ["appId"]
 [config_schema.properties.appId]
 type = "string"
 title = "App ID"
-description = "Lark / Feishu application App ID (cli_...)"
+description = "The App ID of the custom app on the Feishu or Lark open platform."
+min_length = 1
+
+[config_schema.properties.appSecretEnv]
+type = "string"
+title = "App Secret environment variable"
+description = "The name of an environment variable on the computer that holds the App Secret; App Secret wins when both are set."
+min_length = 1
 
 [config_schema.properties.appSecret]
 type = "string"
 title = "App Secret"
-description = "Lark / Feishu application App Secret"
+description = "The App Secret of that custom app."
+empty = "Read from the environment variable"
 write_only = true
-
-[config_schema.properties.appSecretEnv]
-type = "string"
-title = "App Secret Env Var"
-description = "Optional environment variable name containing the Lark / Feishu App Secret"
 
 [config_schema.properties.region]
 type = "string"
 title = "Region"
-description = "Lark / Feishu region preset: feishu (https://open.feishu.cn) or lark (https://open.larksuite.com)"
+description = "Where the custom app was created; choose Lark for the international platform."
 enum = ["feishu", "lark"]
 default = "feishu"
 
-[config_schema.properties.domain]
-type = "string"
-title = "API Base URL"
-description = "API base URL override: https://open.feishu.cn (Feishu) or https://open.larksuite.com (Lark)"
-default = "https://open.feishu.cn"
+[config_schema.x-locales.en]
+"app_id.title" = "App ID"
+"app_id.description" = "The App ID of the custom app on the Feishu or Lark open platform."
+"appId.title" = "App ID"
+"appId.description" = "The App ID of the custom app on the Feishu or Lark open platform."
+"app_secret_env.title" = "App Secret environment variable"
+"app_secret_env.description" = "The name of an environment variable on the computer that holds the App Secret; App Secret wins when both are set."
+"appSecretEnv.title" = "App Secret environment variable"
+"appSecretEnv.description" = "The name of an environment variable on the computer that holds the App Secret; App Secret wins when both are set."
+"app_secret.title" = "App Secret"
+"app_secret.description" = "The App Secret of that custom app."
+"app_secret.empty" = "Read from the environment variable"
+"appSecret.title" = "App Secret"
+"appSecret.description" = "The App Secret of that custom app."
+"appSecret.empty" = "Read from the environment variable"
+"region.title" = "Region"
+"region.description" = "Where the custom app was created; choose Lark for the international platform."
+"region.feishu" = "Feishu open.feishu.cn"
+"region.lark" = "Lark open.larksuite.com"
+
+[config_schema.x-locales.zh-CN]
+"app_id.title" = "App ID"
+"app_id.description" = "飞书开放平台里自建应用的 App ID。"
+"appId.title" = "App ID"
+"appId.description" = "飞书开放平台里自建应用的 App ID。"
+"app_secret_env.title" = "App Secret 环境变量"
+"app_secret_env.description" = "电脑上存放 App Secret 的环境变量名；与 App Secret 都填写时以 App Secret 为准。"
+"appSecretEnv.title" = "App Secret 环境变量"
+"appSecretEnv.description" = "电脑上存放 App Secret 的环境变量名；与 App Secret 都填写时以 App Secret 为准。"
+"app_secret.title" = "App Secret"
+"app_secret.description" = "这个自建应用的 App Secret。"
+"app_secret.empty" = "从环境变量读取"
+"appSecret.title" = "App Secret"
+"appSecret.description" = "这个自建应用的 App Secret。"
+"appSecret.empty" = "从环境变量读取"
+"region.title" = "区域"
+"region.description" = "自建应用所在的平台，海外版 Lark 选后者。"
+"region.feishu" = "飞书 open.feishu.cn"
+"region.lark" = "Lark open.larksuite.com"
