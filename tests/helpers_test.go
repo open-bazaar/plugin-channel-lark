@@ -1,23 +1,16 @@
 package lark_test
 
 import (
-	"regexp"
 	"testing"
 
 	"github.com/open-bazaar/test-bazaar-plugin/fixtures"
 	"github.com/open-bazaar/test-bazaar-plugin/pkg/bcnacceptance"
 )
 
-var ansiRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
-
 type auditEvent = bcnacceptance.AuditEvent
 type reviewConversation = bcnacceptance.ReviewConversation
 type runningBCN = bcnacceptance.RunningBCN
 type receiptOverrides = bcnacceptance.ReceiptOverrides
-
-func cleanEnv(extra map[string]string) []string {
-	return bcnacceptance.CleanEnv(extra)
-}
 
 func resolveBCNBin(t *testing.T) string {
 	t.Helper()

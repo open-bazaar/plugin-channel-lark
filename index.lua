@@ -145,6 +145,9 @@ local pendingByToken = {} -- callback token -> entry
 local pendingByPromptId = {} -- promptId -> entry
 local activeCardTasks = {} -- { [tracker] = true }
 
+-- Async deduplicated turn-event read-marker tracking (bounded ring)
+local reactionState = { max = 512, seen = {}, order = {} }
+
 -- ---------------- Timer & Utility Helpers ----------------
 
 local function isNull(v)
@@ -476,7 +479,7 @@ local function parseTarget(target)
             receiveIdType = "open_id",
             chatId = cleanChat,
             openId = cleanChat,
-            threadId = "",
+            threadId = cleanThread ~= "0" and cleanThread or "",
             botId = botId,
           }
         end
@@ -505,7 +508,25 @@ local function parseTarget(target)
     error('lark: invalid target "' .. raw .. '"', 0)
   end
   if string.sub(raw, 1, 3) == "dm:" then
-    local id = providerText(trim(string.sub(raw, 4)))
+    local rest = trim(string.sub(raw, 4))
+    local idx = string.find(rest, ":thread:", 1, true)
+    if idx then
+      local id = providerText(trim(string.sub(rest, 1, idx - 1)))
+      local threadId = providerText(trim(string.sub(rest, idx + 8)))
+      if not id or not threadId then
+        error('lark: invalid DM thread target "' .. raw .. '"', 0)
+      end
+      local isOpenId = string.sub(id, 1, 3) == "ou_"
+      return {
+        kind = "dm",
+        receiveId = id,
+        receiveIdType = isOpenId and "open_id" or "chat_id",
+        chatId = id,
+        openId = isOpenId and id or "",
+        threadId = threadId,
+      }
+    end
+    local id = providerText(rest)
     if not id then
       error("lark: empty DM target id", 0)
     end
@@ -575,10 +596,13 @@ local function conversationKey(target)
   local bid = (botIdentity and botIdentity.id) or parsed.botId or ""
   if bid ~= "" then
     local chatOrOpen = parsed.kind == "dm" and parsed.receiveId or parsed.chatId
-    local tid = (parsed.kind == "thread" and parsed.threadId ~= "") and parsed.threadId or "0"
+    local tid = (parsed.threadId ~= nil and parsed.threadId ~= "") and parsed.threadId or "0"
     return "lark:bot:" .. bid .. ":chat:" .. chatOrOpen .. ":thread:" .. tid
   end
   if parsed.kind == "dm" then
+    if parsed.threadId ~= nil and parsed.threadId ~= "" then
+      return "lark:" .. regionKey .. ":dm:" .. parsed.receiveId .. ":thread:" .. parsed.threadId
+    end
     return "lark:" .. regionKey .. ":dm:" .. parsed.receiveId
   end
   if parsed.kind == "thread" then
@@ -1340,8 +1364,10 @@ local function buildInboundEvent(msg, opts)
   })
 
   local attachments = {}
-  for _, res in ipairs(projected.resources) do
-    attachments[#attachments + 1] = downloadResourceAttachment(messageId, res)
+  if not opts.skipAttachments then
+    for _, res in ipairs(projected.resources) do
+      attachments[#attachments + 1] = downloadResourceAttachment(messageId, res)
+    end
   end
 
   local senderInfo = resolveSenderInfo(opts.sender)
@@ -1357,7 +1383,8 @@ local function buildInboundEvent(msg, opts)
   if opts.forceMentionsAgent ~= nil then
     mentionsAgent = opts.forceMentionsAgent and true or false
   elseif opts.kind == "dm" then
-    mentionsAgent = false
+    -- 0.3 I15 parity: wire projected.mentionedBot and replyToBot in DMs so bare @BotName DMs are not dropped.
+    mentionsAgent = (projected.mentionedBot == true) or (opts.replyToBot == true)
   else
     -- 0.3 parity (contrib-lark/channel.py:610): every non-quoted Lark group/thread
     -- event delivered to the bot sets mentions_agent = true so approved groups
@@ -1425,6 +1452,7 @@ local function fetchQuotedParent(parentId, ctx)
     log.warn("lark quoted parent chat_id mismatch", { parentId = parentId, chatId = ctx.chatId })
     return nil
   end
+  -- 0.3 parity: never re-download quoted parent media on every reply.
   local buildOk, ev = pcall(buildInboundEvent, parent, {
     target = ctx.target,
     convKey = ctx.convKey,
@@ -1437,6 +1465,7 @@ local function fetchQuotedParent(parentId, ctx)
     replyToId = "",
     forceMentionsAgent = false,
     silent = true,
+    skipAttachments = true,
   })
   if not buildOk then
     log.warn("lark quoted parent fetch failed", {
@@ -1502,14 +1531,15 @@ local function processInboundEvent(payloadObj)
   end
 
   local isDM = chatType == "p2p"
-  local threadId = (not isDM) and threadVal or nil
+  -- 0.3 I15 parity: preserve thread_id for both DMs and groups.
+  local threadId = threadVal
   local parentId = parentVal
   local rootId = rootVal
 
-  -- Unify DM targets strictly on peer open_id (dm:${senderOpenId}) while mapping oc_ chat_id.
+  -- Unify DM targets strictly on peer open_id (dm:${senderOpenId}[:thread:${threadId}]) while mapping oc_ chat_id.
   local target
   if isDM then
-    target = "dm:" .. senderOpenId
+    target = threadId and ("dm:" .. senderOpenId .. ":thread:" .. threadId) or ("dm:" .. senderOpenId)
   elseif threadId then
     target = "group:" .. chatId .. ":thread:" .. threadId
   else
@@ -1517,7 +1547,17 @@ local function processInboundEvent(payloadObj)
   end
   local kind = isDM and "dm" or (threadId and "thread" or "group")
   local convKey = conversationKey(target)
-  local parentConvKey = (not isDM and threadId) and groupConversationKey(chatId) or ""
+  local parentConvKey = ""
+  local parentTarget = ""
+  if threadId then
+    if isDM then
+      parentTarget = "dm:" .. senderOpenId
+      parentConvKey = conversationKey(parentTarget)
+    else
+      parentTarget = "group:" .. chatId
+      parentConvKey = groupConversationKey(chatId)
+    end
+  end
 
   if isDM then
     rememberDmChat(senderOpenId, chatId)
@@ -1535,7 +1575,6 @@ local function processInboundEvent(payloadObj)
     displayName = groupTitle or chatId
   end
 
-  local parentTarget = (not isDM and threadId) and ("group:" .. chatId) or ""
   local replyToBot = false
   if parentId then
     local quotedEvent = fetchQuotedParent(parentId, {
@@ -1920,7 +1959,7 @@ local function handleCardCallback(payloadObj)
   local statusLabel = actionLabel
   if cb.actionId == "deny" or cb.actionId == "reject" then
     statusLabel = "Rejected"
-  elseif cb.actionId == "approve" then
+  elseif cb.actionId == "approve" or string.sub(cb.actionId, 1, 8) == "approve:" then
     statusLabel = "Approved"
   end
   local decidedCard = buildApprovalCard(entry, statusLabel)
@@ -2565,6 +2604,8 @@ local function resetRuntimeState()
   pendingByToken = {}
   pendingByPromptId = {}
   activeCardTasks = {}
+  reactionState.seen = {}
+  reactionState.order = {}
 end
 
 local function waitTrackersWithBudget(trackers, budgetMs)
@@ -2629,22 +2670,25 @@ local function connect(_ctx, config, emit)
   end
 end
 
-local function send(request)
+local function send(request, onDelivery)
   if not botIdentity or stopping then
-    error("lark: channel is not connected", 0)
+    return { status = "failed", retryable = false, error = "lark: channel is not connected" }
   end
   local req = type(request) == "table" and request or {}
-  local parsed = parseTarget(req.target)
-  if parsed.botId and parsed.botId ~= "" and parsed.botId ~= botIdentity.id then
-    error("lark: outbound route belongs to another bot", 0)
+  local parseOk, parsed = pcall(parseTarget, req.target)
+  if not parseOk then
+    return { status = "failed", retryable = false, error = scrubSecrets(errMessage(parsed)) }
   end
-  local inThread = parsed.kind == "thread"
+  if parsed.botId and parsed.botId ~= "" and parsed.botId ~= botIdentity.id then
+    return { status = "failed", retryable = false, error = "lark: outbound route belongs to another bot" }
+  end
+  local inThread = parsed.threadId ~= nil and parsed.threadId ~= ""
   local anchor = providerMessageAnchor(req.replyToId)
   if not anchor and inThread then
     anchor = getTopicRoot(parsed.threadId)
   end
   if inThread and not anchor then
-    error("lark: topic delivery requires a reply anchor", 0)
+    return { status = "failed", retryable = false, error = "lark: topic delivery requires a reply anchor" }
   end
 
   local body = (not isNull(req.body)) and tostring(req.body) or ""
@@ -2652,109 +2696,206 @@ local function send(request)
 
   local attIds = type(req.attachmentIds) == "table" and req.attachmentIds or {}
   if #chunks == 0 and #attIds == 0 then
-    error("lark: outbound message must not be empty", 0)
+    return { status = "failed", retryable = false, error = "lark: outbound message must not be empty" }
   end
 
   -- Preflight-validate all attachments before sending any message part.
   local preparedAttachments = {}
   for _, attId in ipairs(attIds) do
     if not attachmentsMod then
-      error("lark: attachments permission not granted", 0)
+      return { status = "failed", retryable = false, error = "lark: attachments permission not granted" }
     end
-    local meta = attachmentsMod.stat(attId)
-    preparedAttachments[#preparedAttachments + 1] = validateAttachmentMeta(attId, meta)
+    local statOk, meta = pcall(attachmentsMod.stat, attId)
+    if not statOk then
+      return { status = "failed", retryable = false, error = scrubSecrets(errMessage(meta)) }
+    end
+    local valOk, prepared = pcall(validateAttachmentMeta, attId, meta)
+    if not valOk then
+      return { status = "failed", retryable = false, error = scrubSecrets(errMessage(prepared)) }
+    end
+    preparedAttachments[#preparedAttachments + 1] = prepared
   end
 
+  local deliveryCb = type(onDelivery) == "function" and onDelivery or nil
+  local resumeFrom = tonumber(req.resumeFromIndex) or 0
+  if resumeFrom < 0 then
+    resumeFrom = 0
+  end
   local sentIds = {}
 
-  for _, chunk in ipairs(chunks) do
-    local uuid = generateUuid()
-    local ok, sent = pcall(sendSingleMessageWithRetry, {
-      anchor = anchor,
-      inThread = inThread,
-      parsed = parsed,
-      msgType = "post",
-      content = markdownPostContent(chunk),
-      uuid = uuid,
-    })
-    if not ok then
-      local safeErr = scrubSecrets(errMessage(sent))
-      if #sentIds > 0 then
-        return { status = "partial", ids = json.array(sentIds), error = safeErr }
-      end
-      if isAmbiguousDeliveryError(sent) then
-        return { status = "unknown", ids = json.array(sentIds), error = safeErr }
-      end
-      error(safeErr, 0)
+  local function emitDeliveredPart(part)
+    if not deliveryCb then
+      return
     end
-    sentIds[#sentIds + 1] = sent.messageId
-    -- In a thread/topic chain every part onto the previous sent message; otherwise reply only once.
-    anchor = inThread and sent.messageId or nil
+    local cbOk, cbErr = pcall(deliveryCb, part)
+    if not cbOk then
+      error({ __deliveryCallbackErr = true, err = cbErr }, 0)
+    end
   end
 
-  for _, prepared in ipairs(preparedAttachments) do
-    local upOk, mediaKey = pcall(uploadAttachmentWithRetry, prepared)
-    if not upOk then
-      local safeErr = scrubSecrets(errMessage(mediaKey))
-      if #sentIds > 0 then
-        return { status = "partial", ids = json.array(sentIds), error = safeErr }
+  local function sendFailureResult(partIdx, err, beforeSend)
+    local safeErr = scrubSecrets(errMessage(err))
+    local hasPrior = #sentIds > 0 or resumeFrom > 0
+    if not beforeSend and isAmbiguousDeliveryError(err) then
+      if hasPrior then
+        return { status = "partial", ids = json.array(sentIds), retryable = false, error = safeErr }
       end
-      error(safeErr, 0)
+      return { status = "unknown", ids = json.array(sentIds), error = safeErr }
     end
-
-    local keyField = prepared.msgType == "image" and "image_key" or "file_key"
-    local uuid = generateUuid()
-    local sendOk, sent = pcall(sendSingleMessageWithRetry, {
-      anchor = anchor,
-      inThread = inThread,
-      parsed = parsed,
-      msgType = prepared.msgType,
-      content = json.encode({ [keyField] = mediaKey }),
-      uuid = uuid,
-    })
-    if not sendOk then
-      local safeErr = scrubSecrets(errMessage(sent))
-      if #sentIds > 0 then
-        return { status = "partial", ids = json.array(sentIds), error = safeErr }
+    local retryable = isRateLimitError(err)
+      or (beforeSend and (outboundMod.isLarkTransportError(err) or (isLarkApiError(err) and (err.httpStatus or 0) >= 500)))
+    local retryAfterMs = isLarkApiError(err) and (err.retryAfterMs or 0) or 0
+    if hasPrior then
+      local out = {
+        status = "partial",
+        ids = json.array(sentIds),
+        retryable = retryable,
+        error = safeErr,
+      }
+      if retryAfterMs > 0 then
+        out.retryAfterMs = retryAfterMs
       end
-      if isAmbiguousDeliveryError(sent) then
-        return { status = "unknown", ids = json.array(sentIds), error = safeErr }
+      if retryable then
+        out.nextPartIndex = partIdx
       end
-      error(safeErr, 0)
+      return out
     end
-    sentIds[#sentIds + 1] = sent.messageId
-    anchor = inThread and sent.messageId or nil
+    local out = {
+      status = "failed",
+      ids = json.array(sentIds),
+      retryable = retryable,
+      error = safeErr,
+    }
+    if retryAfterMs > 0 then
+      out.retryAfterMs = retryAfterMs
+    end
+    return out
   end
 
-  return { status = "sent", ids = json.array(sentIds) }
+  local ok, result = pcall(function()
+    local partIdx = 0
+    for _, chunk in ipairs(chunks) do
+      if partIdx >= resumeFrom then
+        local partAnchor = (inThread or partIdx == 0) and anchor or nil
+        local uuid = generateUuid()
+        local sendOk, sent = pcall(sendSingleMessageWithRetry, {
+          anchor = partAnchor,
+          inThread = inThread,
+          parsed = parsed,
+          msgType = "post",
+          content = markdownPostContent(chunk),
+          uuid = uuid,
+        })
+        if not sendOk then
+          return sendFailureResult(partIdx, sent, false)
+        end
+        sentIds[#sentIds + 1] = sent.messageId
+        emitDeliveredPart({
+          index = partIdx,
+          id = sent.messageId,
+          providerMsgId = sent.messageId,
+          status = "sent",
+          body = chunk,
+        })
+        -- In a thread/topic chain every part onto the previous sent message; otherwise reply only once.
+        anchor = inThread and sent.messageId or nil
+      end
+      partIdx = partIdx + 1
+    end
+
+    for _, prepared in ipairs(preparedAttachments) do
+      if partIdx >= resumeFrom then
+        local upOk, mediaKey = pcall(uploadAttachmentWithRetry, prepared)
+        if not upOk then
+          return sendFailureResult(partIdx, mediaKey, true)
+        end
+
+        local partAnchor = (inThread or partIdx == 0) and anchor or nil
+        local keyField = prepared.msgType == "image" and "image_key" or "file_key"
+        local uuid = generateUuid()
+        local sendOk, sent = pcall(sendSingleMessageWithRetry, {
+          anchor = partAnchor,
+          inThread = inThread,
+          parsed = parsed,
+          msgType = prepared.msgType,
+          content = json.encode({ [keyField] = mediaKey }),
+          uuid = uuid,
+        })
+        if not sendOk then
+          return sendFailureResult(partIdx, sent, false)
+        end
+        sentIds[#sentIds + 1] = sent.messageId
+        emitDeliveredPart({
+          index = partIdx,
+          id = sent.messageId,
+          providerMsgId = sent.messageId,
+          status = "sent",
+          attachmentPaths = json.array({ prepared.filename }),
+        })
+        anchor = inThread and sent.messageId or nil
+      end
+      partIdx = partIdx + 1
+    end
+
+    return { status = "sent", ids = json.array(sentIds) }
+  end)
+
+  if not ok then
+    if type(result) == "table" and result.__deliveryCallbackErr then
+      error(result.err, 0)
+    end
+    error(scrubSecrets(errMessage(result)), 0)
+  end
+  return result
 end
 
-local function setTyping(_target, active, meta)
-  if not active or stopping or not botIdentity then
+local function onTurnEvent(event)
+  if stopping or not botIdentity or not isRecord(event) then
     return
   end
-  local messageId = isRecord(meta) and providerMessageAnchor(meta.messageId) or nil
+  local evType = type(event.type) == "string" and event.type or ""
+  if evType == "turn_completed" or evType == "turn_failed" or evType == "turn_cancelled" then
+    return
+  end
+  local messageId = providerMessageAnchor(event.messageId)
   if not messageId then
     return
   end
-  local ok, err = pcall(
-    larkRequest,
-    "message_reaction_create",
-    "POST",
-    "/open-apis/im/v1/messages/" .. encodeComponentStrict(messageId) .. "/reactions",
-    {
-      body = { reaction_type = { emoji_type = READ_MARKER_EMOJI } },
-      timeoutMs = CALL_TIMEOUT_MS,
-      maxRateLimitRetries = 1,
-    }
-  )
-  if not ok then
-    log.warn("lark read-marker reaction failed", {
-      messageId = messageId,
-      emoji = READ_MARKER_EMOJI,
-      error = scrubSecrets(errMessage(err)),
-    })
+  if reactionState.seen[messageId] then
+    return
   end
+  reactionState.seen[messageId] = true
+  reactionState.order[#reactionState.order + 1] = messageId
+  if #reactionState.order > reactionState.max then
+    local oldest = table.remove(reactionState.order, 1)
+    if oldest then
+      reactionState.seen[oldest] = nil
+    end
+  end
+  -- 0.3 parity: emit read-marker reaction asynchronously so turn events never block the actor.
+  task.fork(function()
+    if stopping or not botIdentity then
+      return
+    end
+    local ok, err = pcall(
+      larkRequest,
+      "message_reaction_create",
+      "POST",
+      "/open-apis/im/v1/messages/" .. encodeComponentStrict(messageId) .. "/reactions",
+      {
+        body = { reaction_type = { emoji_type = READ_MARKER_EMOJI } },
+        timeoutMs = CALL_TIMEOUT_MS,
+        maxRateLimitRetries = 1,
+      }
+    )
+    if not ok then
+      log.warn("lark read-marker reaction failed", {
+        messageId = messageId,
+        emoji = READ_MARKER_EMOJI,
+        error = scrubSecrets(errMessage(err)),
+      })
+    end
+  end)
 end
 
 local function promptInteraction(prompt)
@@ -2774,7 +2915,7 @@ local function promptInteraction(prompt)
   if parsed.botId and parsed.botId ~= "" and parsed.botId ~= botIdentity.id then
     error("lark: approval route belongs to another bot", 0)
   end
-  local inThread = parsed.kind == "thread"
+  local inThread = parsed.threadId ~= nil and parsed.threadId ~= ""
   local anchor = providerMessageAnchor(p.replyToId)
   if not anchor and inThread then
     anchor = getTopicRoot(parsed.threadId)
@@ -2867,9 +3008,16 @@ local function cancelInteraction(promptId, reason)
     return
   end
   local cleanReason = not isNull(reason) and trim(reason) or ""
-  local feedback = cleanReason ~= ""
-      and ("Action rejected: " .. cleanReason)
-    or "Action rejected: the approval request was cancelled"
+  local reasonLabels = {
+    turn_ended = "Action rejected: the turn ended before approval completed",
+    timeout = "Action rejected: approval timed out",
+    session_closed = "Action rejected: the agent session closed",
+    channel_stopped = "Action rejected: the Lark channel stopped",
+    cancelled = "Action rejected: the approval request was cancelled",
+    canceled = "Action rejected: the approval request was cancelled",
+  }
+  local feedback = reasonLabels[string.lower(cleanReason)]
+    or (cleanReason ~= "" and ("Action rejected: " .. cleanReason) or "Action rejected: the approval request was cancelled")
   closePendingPrompt(entry, feedback)
 end
 
@@ -2982,7 +3130,7 @@ return {
   connect = connect,
   send = send,
   disconnect = disconnect,
-  setTyping = setTyping,
+  onTurnEvent = onTurnEvent,
   promptInteraction = promptInteraction,
   cancelInteraction = cancelInteraction,
   resolveDM = resolveDM,

@@ -8,7 +8,7 @@ min_host_version = "0.4.0-rc.1"
 license = "Apache-2.0"
 main = "index.lua"
 capabilities = [
-  "typing",
+  "turn_events",
   "interactive_prompt",
   "dm_resolve",
   "conversation_key",
