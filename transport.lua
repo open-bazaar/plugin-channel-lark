@@ -40,11 +40,7 @@ local function delay_ms(seconds)
 end
 
 local function required_header(headers, key)
-	local vals = frame.header_values(headers, key)
-	if #vals ~= 1 or vals[1] == "" then
-		errors.raise("FrameDecodeError", "frame is missing a unique " .. key .. " header")
-	end
-	return vals[1]
+	return frame.unique_header(headers, key)
 end
 
 local function integer_header(headers, key)
@@ -269,7 +265,7 @@ function Transport:run(startup_deadline_ms)
 			local cfg = self:config()
 			if not is_authentication_error(err) and (cfg.reconnect_count < 0 or attempts <= cfg.reconnect_count) then
 				local nonce_ms = delay_ms(cfg.reconnect_nonce)
-				local jitter = nonce_ms > 0 and math.random(0, nonce_ms) or 0
+				local jitter = nonce_ms > 0 and bcn.random_int(nonce_ms + 1) or 0
 				retry_ms = jitter + delay_ms(cfg.reconnect_interval)
 			end
 		end

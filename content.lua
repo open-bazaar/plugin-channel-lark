@@ -152,11 +152,13 @@ local function make_resource(value, resource_type)
 			break
 		end
 	end
-	local name = content.safe_filename(raw_name, resource_type)
+	local explicit_name = content.is_safe_filename(raw_name) and raw_name or nil
+	local name = explicit_name or resource_type
 	return {
 		file_key = key,
 		resource_type = resource_type,
 		name = name,
+		explicit_name = explicit_name,
 		media_type = content.provider_text(mapping.mime_type),
 		placeholder = "[" .. resource_type .. ": " .. name .. "]",
 	}

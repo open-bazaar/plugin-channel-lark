@@ -1,4 +1,5 @@
--- Inbound resource naming/materialization and outbound file preflight checks.
+-- Inbound resource references/materialization and outbound file preflight checks.
+local bcn = require "bcn"
 local files = require "bcn.attachments"
 local errors = require "errors"
 local values = require "values"
@@ -10,52 +11,6 @@ local MAX_IMAGE_BYTES = 10 * 1024 * 1024
 local MAX_FILE_BYTES = 30 * 1024 * 1024
 
 local DOWNLOAD_TYPES = { image = "image", file = "file", audio = "file", media = "file" }
-
-local DEFAULT_MEDIA_TYPE = {
-	image = "image/png",
-	audio = "audio/mpeg",
-	media = "video/mp4",
-}
-
-local MIME_TO_EXT = {
-	["image/png"] = ".png",
-	["image/jpeg"] = ".jpg",
-	["image/gif"] = ".gif",
-	["image/webp"] = ".webp",
-	["image/bmp"] = ".bmp",
-	["image/tiff"] = ".tiff",
-	["image/x-icon"] = ".ico",
-	["audio/mpeg"] = ".mp3",
-	["audio/opus"] = ".opus",
-	["audio/ogg"] = ".ogg",
-	["audio/wav"] = ".wav",
-	["video/mp4"] = ".mp4",
-	["application/pdf"] = ".pdf",
-	["text/plain"] = ".txt",
-}
-
-local EXT_TO_MIME = {
-	[".png"] = "image/png",
-	[".jpg"] = "image/jpeg",
-	[".jpeg"] = "image/jpeg",
-	[".gif"] = "image/gif",
-	[".webp"] = "image/webp",
-	[".bmp"] = "image/bmp",
-	[".tif"] = "image/tiff",
-	[".tiff"] = "image/tiff",
-	[".ico"] = "image/x-icon",
-	[".opus"] = "audio/opus",
-	[".mp3"] = "audio/mpeg",
-	[".mp4"] = "video/mp4",
-	[".pdf"] = "application/pdf",
-	[".doc"] = "application/msword",
-	[".docx"] = "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-	[".ppt"] = "application/vnd.ms-powerpoint",
-	[".pptx"] = "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-	[".xls"] = "application/vnd.ms-excel",
-	[".xlsx"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-	[".txt"] = "text/plain",
-}
 
 local IMAGE_SUFFIXES = {
 	[".bmp"] = true, [".gif"] = true, [".ico"] = true, [".jpeg"] = true,
@@ -69,21 +24,6 @@ local DOCUMENT_FILE_TYPES = {
 	[".xls"] = "xls", [".xlsx"] = "xls",
 }
 
-local function is_suffix(s)
-	return #s > 1 and #s <= 11 and s:byte(1) == 46 and s:sub(2):match("^[A-Za-z0-9]+$") ~= nil
-end
-
-local function suffix_of(name)
-	local dot = name:match(".*()%.")
-	if dot and dot > 1 then
-		local ext = name:sub(dot)
-		if is_suffix(ext) then
-			return ext
-		end
-	end
-	return ""
-end
-
 local function path_ext_lower(name)
 	local dot = name:match(".*()%.")
 	if dot and dot > 1 then
@@ -92,26 +32,9 @@ local function path_ext_lower(name)
 	return ""
 end
 
-function attachments.resource_name(event_name, media_type, resource_type)
-	if suffix_of(event_name) ~= "" then
-		return event_name
-	end
-	local declared = values.strip(values.partition(media_type or "", ";")):lower()
-	local ext = ""
-	if declared ~= "" and not declared:match("/octet%-stream$") then
-		ext = MIME_TO_EXT[declared] or ""
-	end
-	if ext == "" then
-		local fallback = DEFAULT_MEDIA_TYPE[resource_type]
-		if fallback ~= nil then
-			ext = MIME_TO_EXT[fallback] or ""
-		end
-	end
-	return ext ~= "" and (event_name .. ext) or event_name
-end
-
 -- inbound maps parsed Lark resources into 0.4 inbound attachment descriptors without
--- making any network call before the conversation is approved.
+-- making any network call before the conversation is approved. Missing suffixes and
+-- MIME types are resolved from response headers when materialize downloads the resource.
 function attachments.inbound(provider_message_id, resources)
 	local out = {}
 	for i, res in ipairs(resources) do
@@ -134,17 +57,17 @@ function attachments.inbound(provider_message_id, resources)
 					error = "resource_download_unsupported",
 				}
 			else
-				local media_type = res.media_type or DEFAULT_MEDIA_TYPE[res.resource_type]
-				local name = attachments.resource_name(res.name, media_type, res.resource_type)
 				out[i] = {
-					name = name,
+					name = res.name,
 					kind = res.resource_type,
 					state = "ready",
-					media_type = media_type,
+					media_type = res.media_type,
 					ref = {
 						message_id = provider_message_id,
 						file_key = res.file_key,
 						resource_type = download_type,
+						kind = res.resource_type,
+						explicit_name = res.explicit_name,
 					},
 				}
 			end
@@ -158,7 +81,12 @@ function attachments.materialize(api, ref, opts)
 		if not values.map(ref) or not values.str(ref.message_id) or not values.str(ref.file_key) or not values.str(ref.resource_type) then
 			errors.raise("ValueError", "Lark attachment reference is invalid")
 		end
-		return api:download_resource(ref.message_id, ref.file_key, ref.resource_type, opts)
+		return api:download_resource(ref.message_id, ref.file_key, ref.resource_type, {
+			attachment_id = opts.attachment_id,
+			name = ref.explicit_name or "",
+			kind = ref.kind,
+			media_type = opts.media_type,
+		})
 	end)
 	if not ok then
 		return nil, "lark_attachment_failed:" .. errors.class(result)
@@ -216,7 +144,11 @@ function attachments.prepare_outbound(list)
 			end
 			local mtype = attachments.message_type(att.name)
 			local max_size = mtype == "image" and MAX_IMAGE_BYTES or MAX_FILE_BYTES
-			local media_type = att.media_type or EXT_TO_MIME[path_ext_lower(att.name)] or "application/octet-stream"
+			local media_type = att.media_type
+			if not values.str(media_type) or media_type == "" then
+				local guessed = bcn.mime.type(att.name)
+				media_type = guessed ~= "" and guessed or "application/octet-stream"
+			end
 			if media_type:find("[\r\n]") then
 				errors.raise("ValueError", "Lark attachment media type contains a line break: " .. att.name)
 			end

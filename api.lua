@@ -87,48 +87,12 @@ local function response_id(body, method, field_name)
 	return v
 end
 
-local function encode_query(params)
+local function query_suffix(params)
 	if params == nil then
 		return ""
 	end
-	local keys = {}
-	for k in pairs(params) do
-		keys[#keys + 1] = k
-	end
-	table.sort(keys)
-	local parts = {}
-	for i, k in ipairs(keys) do
-		parts[i] = values.url_quote(k) .. "=" .. values.url_quote(tostring(params[k]))
-	end
-	return #parts > 0 and ("?" .. table.concat(parts, "&")) or ""
-end
-
-local function parse_query(qs)
-	local out = {}
-	if qs == nil or qs == "" then
-		return out
-	end
-	local start = 1
-	while true do
-		local amp = qs:find("&", start, true)
-		local pair = amp and qs:sub(start, amp - 1) or qs:sub(start)
-		if pair ~= "" then
-			local k, sep, v = values.partition(pair, "=")
-			local key = values.url_unquote(k:gsub("+", " "))
-			local val = sep ~= "" and values.url_unquote(v:gsub("+", " ")) or ""
-			local list = out[key]
-			if list == nil then
-				out[key] = { val }
-			else
-				list[#list + 1] = val
-			end
-		end
-		if not amp then
-			break
-		end
-		start = amp + 1
-	end
-	return out
+	local encoded = bcn.url.query_encode(params)
+	return encoded ~= "" and ("?" .. encoded) or ""
 end
 
 local function query_text(list, field_name)
@@ -193,7 +157,7 @@ function Api:request_json(method, http_method, path, opts)
 	end
 	local ok, resp = pcall(http.request, {
 		method = http_method,
-		url = self.base_url .. path .. encode_query(opts.params),
+		url = self.base_url .. path .. query_suffix(opts.params),
 		headers = headers,
 		body = body_str,
 		timeout_ms = timeout_ms,
@@ -320,17 +284,14 @@ function Api:get_endpoint(timeout_ms)
 	if not values.str(url) or url == "" then
 		error(api.api_error("ws_endpoint", 200, 0, "provider response is missing endpoint URL"), 0)
 	end
-	local scheme, rest = url:match("^([A-Za-z][A-Za-z0-9+.-]*)://(.+)$")
-	if scheme ~= "wss" or not rest then
+	local ok_url, parsed = pcall(bcn.url.parse, url)
+	if not ok_url or parsed.scheme ~= "wss" or parsed.host == "" then
 		error(api.api_error("ws_endpoint", 200, 0, "provider endpoint URL is invalid"), 0)
 	end
-	local host_part = rest:match("^([^/?#]+)")
-	if not host_part or host_part == "" then
-		error(api.api_error("ws_endpoint", 200, 0, "provider endpoint URL is invalid"), 0)
+	local ok_query, query = pcall(bcn.url.query_decode, parsed.raw_query)
+	if not ok_query then
+		error(api.api_error("ws_endpoint", 200, 0, "provider endpoint URL query is invalid"), 0)
 	end
-	local _, sep, qpart = values.partition(rest, "?")
-	local query_str = sep ~= "" and values.partition(qpart, "#") or ""
-	local query = parse_query(query_str)
 	local service_id = values.integer(query_text(query.service_id, "service_id"))
 	if service_id == nil then
 		errors.raise("ValueError", "Lark endpoint service_id is invalid")
@@ -348,17 +309,17 @@ function Api:get_bot_info(timeout_ms)
 end
 
 function Api:get_user(open_id, timeout_ms)
-	return self:call("contact_user", "GET", "/open-apis/contact/v3/users/" .. values.url_quote(open_id), timeout_ms, {
+	return self:call("contact_user", "GET", "/open-apis/contact/v3/users/" .. bcn.url.quote(open_id), timeout_ms, {
 		params = { user_id_type = "open_id" },
 	})
 end
 
 function Api:get_chat(chat_id, timeout_ms)
-	return self:call("chat_get", "GET", "/open-apis/im/v1/chats/" .. values.url_quote(chat_id), timeout_ms)
+	return self:call("chat_get", "GET", "/open-apis/im/v1/chats/" .. bcn.url.quote(chat_id), timeout_ms)
 end
 
 function Api:get_message(message_id, timeout_ms)
-	return self:call("message_get", "GET", "/open-apis/im/v1/messages/" .. values.url_quote(message_id), timeout_ms, {
+	return self:call("message_get", "GET", "/open-apis/im/v1/messages/" .. bcn.url.quote(message_id), timeout_ms, {
 		params = { user_id_type = "open_id" },
 	})
 end
@@ -380,7 +341,7 @@ function Api:send_message(receive_id, receive_id_type, message_type, content, uu
 end
 
 function Api:reply_message(message_id, message_type, content, reply_in_thread, uuid, timeout_ms)
-	local body = self:call("message_reply", "POST", "/open-apis/im/v1/messages/" .. values.url_quote(message_id) .. "/reply",
+	local body = self:call("message_reply", "POST", "/open-apis/im/v1/messages/" .. bcn.url.quote(message_id) .. "/reply",
 		timeout_ms, {
 			json_body = {
 				msg_type = message_type,
@@ -397,7 +358,7 @@ end
 
 function Api:create_reaction(message_id, emoji_type, timeout_ms)
 	local body = self:call("message_reaction_create", "POST",
-		"/open-apis/im/v1/messages/" .. values.url_quote(message_id) .. "/reactions", timeout_ms, {
+		"/open-apis/im/v1/messages/" .. bcn.url.quote(message_id) .. "/reactions", timeout_ms, {
 			json_body = { reaction_type = { emoji_type = emoji_type } },
 		})
 	return response_id(body, "message_reaction_create", "reaction_id")
@@ -410,7 +371,7 @@ function Api:update_card(token, card, timeout_ms)
 end
 
 function Api:patch_card(message_id, card, timeout_ms)
-	self:call("message_patch", "PATCH", "/open-apis/im/v1/messages/" .. values.url_quote(message_id), timeout_ms, {
+	self:call("message_patch", "PATCH", "/open-apis/im/v1/messages/" .. bcn.url.quote(message_id), timeout_ms, {
 		json_body = { content = bcn.json.encode(card) },
 	})
 end
@@ -472,13 +433,17 @@ end
 
 function Api:download_resource(message_id, file_key, resource_type, opts)
 	local token = self:tenant_access_token("message_resource", RESOURCE_TIMEOUT_MS)
-	local url = string.format("%s/open-apis/im/v1/messages/%s/resources/%s?type=%s",
-		self.base_url, values.url_quote(message_id), values.url_quote(file_key), values.url_quote(resource_type))
+	local url = string.format("%s/open-apis/im/v1/messages/%s/resources/%s?%s",
+		self.base_url,
+		bcn.url.quote(message_id),
+		bcn.url.quote(file_key),
+		bcn.url.query_encode({ type = resource_type }))
 	local ok, result = pcall(attachments.download, {
 		url = url,
 		headers = { Authorization = "Bearer " .. token },
 		attachment_id = opts.attachment_id,
 		name = opts.name,
+		kind = opts.kind,
 		media_type = opts.media_type,
 		timeout_ms = RESOURCE_TIMEOUT_MS,
 	})

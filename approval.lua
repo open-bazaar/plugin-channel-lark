@@ -1,5 +1,5 @@
 -- Ask the original sender to approve an action with a Lark schema 2.0 interactive card.
--- Matches 0.3 bazaar_contrib_lark.approval.
+-- Matches 0.3 bazaar_contrib_lark.approval with host-managed localization.
 local bcn = require "bcn"
 local content = require "content"
 local errors = require "errors"
@@ -10,32 +10,20 @@ local approval = {}
 
 local CARD_UPDATE_TIMEOUT_MS = 10000
 
-local TEXT = {
-	["approval.action.command_execution"] = "command execution",
-	["approval.action.file_change"] = "file change",
-	["approval.action.permissions"] = "permissions",
-	["approval.button.approve"] = "✅ Approve",
-	["approval.button.reject"] = "❎ Reject",
-	["approval.callback.approved"] = "Approved",
-	["approval.callback.invalid"] = "Approval is no longer valid",
-	["approval.callback.rejected"] = "Rejected",
-	["approval.callback.sender_mismatch"] = "This approval belongs to another user",
-	["approval.callback.unknown_action"] = "Unknown approval action",
-	["approval.card.status.approved"] = "Approved",
-	["approval.card.status.rejected"] = "Rejected",
-	["approval.feedback.cancelled"] = "Action rejected: the approval request was cancelled",
-	["approval.feedback.channel_stopped"] = "Action rejected: the Lark channel stopped",
-	["approval.prompt.title"] = "Approval required",
+local KNOWN_ACTIONS = {
+	command_execution = true,
+	file_change = true,
+	permissions = true,
 }
 
-local DETAILS = {
-	{ "reason", "" },
-	{ "command", "Command: " },
-	{ "grant_root", "Grant root: " },
-	{ "cwd", "Working directory: " },
-	{ "tool_name", "Tool: " },
-	{ "tool_input", "Input: " },
-	{ "permissions", "Permissions: " },
+local DETAIL_KEYS = {
+	"reason",
+	"command",
+	"grant_root",
+	"cwd",
+	"tool_name",
+	"tool_input",
+	"permissions",
 }
 
 local function make_button(kind, label, action, token)
@@ -56,20 +44,25 @@ end
 
 local function build_card(request, token, status)
 	local appr = request.approval
-	local action = TEXT["approval.action." .. appr.action] or appr.action:gsub("_", " ")
+	local action = KNOWN_ACTIONS[appr.action]
+		and bcn.locale.t("approval.action." .. appr.action)
+		or appr.action:gsub("_", " ")
 	local details = appr.details or values.EMPTY
 	local lines = {}
-	for _, spec in ipairs(DETAILS) do
-		local key, label = spec[1], spec[2]
+	for i = 1, #DETAIL_KEYS do
+		local key = DETAIL_KEYS[i]
 		if values.truthy(details[key]) then
-			lines[#lines + 1] = label .. values.str_of(details[key])
+			local raw = values.str_of(details[key])
+			lines[#lines + 1] = key == "reason"
+				and raw
+				or bcn.locale.t("approval.detail." .. key, { Value = raw })
 		end
 	end
 	local description = values.strip(table.concat(lines, "\n"))
 	if values.length(description) > 4000 then
 		description = values.prefix(description, 3999) .. "…"
 	end
-	local md = "**Action:** " .. action
+	local md = bcn.locale.t("approval.prompt.action", { Action = action })
 	if description ~= "" then
 		md = md .. "\n\n" .. description
 	end
@@ -78,8 +71,8 @@ local function build_card(request, token, status)
 		elements[#elements + 1] = {
 			tag = "column_set",
 			columns = {
-				make_button("primary", TEXT["approval.button.approve"], "approve", token),
-				make_button("danger", TEXT["approval.button.reject"], "reject", token),
+				make_button("primary", "✅ " .. bcn.locale.t("approval.approve"), "approve", token),
+				make_button("danger", "❎ " .. bcn.locale.t("approval.deny"), "reject", token),
 			},
 		}
 	else
@@ -90,31 +83,15 @@ local function build_card(request, token, status)
 		config = { update_multi = true },
 		header = {
 			template = "blue",
-			title = { tag = "plain_text", content = TEXT["approval.prompt.title"] },
+			title = { tag = "plain_text", content = bcn.locale.t("approval.title") },
 		},
 		body = { elements = elements },
 	}
 end
 
-local BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-
--- token_urlsafe_18 matches Python's secrets.token_urlsafe(18): 18 random bytes -> 24 base64url chars.
-local function token_urlsafe_18()
-	local hex = bcn.sha256(bcn.uuid.v7() .. bcn.uuid.v7())
-	local out = {}
-	for i = 1, 36, 6 do
-		local n = tonumber(hex:sub(i, i + 5), 16)
-		for shift = 18, 0, -6 do
-			local index = (n >> shift) & 63
-			out[#out + 1] = BASE64URL:sub(index + 1, index + 1)
-		end
-	end
-	return table.concat(out)
-end
-
 local function toast_payload(text, kind)
 	local toast = bcn.json.encode({ toast = { type = kind, content = text } })
-	return bcn.json.encode({ code = 200, data = values.base64_encode(toast) })
+	return bcn.json.encode({ code = 200, data = bcn.base64.encode(toast) })
 end
 
 local function parse_callback(payload)
@@ -240,7 +217,7 @@ function Approvals:request(req, anchor, timeout_ms)
 	end
 	local started_ms = bcn.monotonic_ms()
 	local deadline_ms = started_ms + math.ceil(timeout_ms)
-	local token = token_urlsafe_18()
+	local token = bcn.random_token(18)
 	local pending = {
 		request = req,
 		token = token,
@@ -275,7 +252,7 @@ function Approvals:request(req, anchor, timeout_ms)
 		error(result, 0)
 	end
 	if result == nil then
-		self:close_card(pending, TEXT["approval.feedback.cancelled"])
+		self:close_card(pending, bcn.locale.t("approval.expired"))
 		return {
 			request_id = request_id,
 			decision = "rejected",
@@ -313,9 +290,9 @@ function Approvals:answer(payload)
 		scope = "once",
 		decided_at_ms = bcn.now(),
 	})
-	local card = build_card(pending.request, pending.token, TEXT["approval.card.status." .. decision])
+	local card = build_card(pending.request, pending.token, bcn.locale.t("approval.card.status." .. decision))
 	return {
-		payload = toast_payload(TEXT["approval.callback." .. decision], "success"),
+		payload = toast_payload(bcn.locale.t("approval.callback." .. decision), "success"),
 		after = function()
 			self:redraw(update_token, card)
 		end,
@@ -333,7 +310,7 @@ function Approvals:stop(timeout_ms)
 				decided_at_ms = now,
 				reason = "channel_stopped",
 			})
-			self:close_card(pending, TEXT["approval.feedback.channel_stopped"])
+			self:close_card(pending, bcn.locale.t("approval.feedback.channel_stopped"))
 		end
 	end
 	self.pending = {}
@@ -342,7 +319,7 @@ end
 
 function Approvals:reject(reason, text_key)
 	self.publish("channel.approval.callback_rejected", { reason = reason })
-	return { payload = toast_payload(TEXT[text_key], "warning") }
+	return { payload = toast_payload(bcn.locale.t(text_key), "warning") }
 end
 
 function Approvals:redraw(update_token, card)

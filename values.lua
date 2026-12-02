@@ -1,4 +1,4 @@
--- JSON type checks, string helpers, URL encoding, and base64 encoding.
+-- JSON type checks and small string helpers.
 local bcn = require "bcn"
 
 local values = {}
@@ -102,14 +102,6 @@ function values.replace(s, old, new)
 	return table.concat(out)
 end
 
-function values.partition(s, sep)
-	local first = s:find(sep, 1, true)
-	if not first then
-		return s, "", ""
-	end
-	return s:sub(1, first - 1), sep, s:sub(first + #sep)
-end
-
 function values.length(s)
 	return utf8.len(s) or #s
 end
@@ -120,43 +112,6 @@ function values.prefix(s, n)
 	end
 	local stop = utf8.offset(s, n + 1)
 	return stop and s:sub(1, stop - 1) or s
-end
-
--- url_quote matches Python's urllib.parse.quote(s, safe="").
-function values.url_quote(s)
-	return (s:gsub("([^A-Za-z0-9_.~-])", function(c)
-		return string.format("%%%02X", c:byte(1))
-	end))
-end
-
--- url_unquote matches Python's urllib.parse.unquote_to_bytes(s).
-function values.url_unquote(s)
-	return (s:gsub("%%([0-9A-Fa-f][0-9A-Fa-f])", function(hex)
-		return string.char(tonumber(hex, 16))
-	end))
-end
-
-local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
-function values.base64_encode(data)
-	local n = #data
-	if n == 0 then
-		return ""
-	end
-	local out = {}
-	local i = 1
-	while i <= n do
-		local a = data:byte(i)
-		local b = i + 1 <= n and data:byte(i + 1) or 0
-		local c = i + 2 <= n and data:byte(i + 2) or 0
-		local triple = (a << 16) | (b << 8) | c
-		out[#out + 1] = B64:sub(((triple >> 18) & 63) + 1, ((triple >> 18) & 63) + 1)
-		out[#out + 1] = B64:sub(((triple >> 12) & 63) + 1, ((triple >> 12) & 63) + 1)
-		out[#out + 1] = i + 1 <= n and B64:sub(((triple >> 6) & 63) + 1, ((triple >> 6) & 63) + 1) or "="
-		out[#out + 1] = i + 2 <= n and B64:sub((triple & 63) + 1, (triple & 63) + 1) or "="
-		i = i + 3
-	end
-	return table.concat(out)
 end
 
 function values.str_of(v)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"mime/multipart"
@@ -168,7 +169,7 @@ func (a *larkApp) messages(ctx context.Context, kind, container string) ([]map[s
 	return out, nil
 }
 
-func (a *larkApp) uploadImage(ctx context.Context, data []byte) (string, error) {
+func (a *larkApp) uploadImage(ctx context.Context, filename string, data []byte) (string, error) {
 	auth, err := a.authHeader(ctx)
 	if err != nil {
 		return "", err
@@ -176,7 +177,7 @@ func (a *larkApp) uploadImage(ctx context.Context, data []byte) (string, error) 
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("image_type", "message")
-	fw, err := mw.CreateFormFile("image", "echo.png")
+	fw, err := mw.CreateFormFile("image", filename)
 	if err != nil {
 		return "", err
 	}
@@ -245,7 +246,7 @@ func (a *larkApp) download(ctx context.Context, msg map[string]any, kind string)
 	return io.ReadAll(resp.Body)
 }
 
-func seedPNG(seed []byte) []byte {
+func seedImage(seed []byte) image.Image {
 	const size = 32
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
 	for y := 0; y < size; y++ {
@@ -259,8 +260,18 @@ func seedPNG(seed []byte) []byte {
 			})
 		}
 	}
+	return img
+}
+
+func seedPNG(seed []byte) []byte {
 	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
+	_ = png.Encode(&buf, seedImage(seed))
+	return buf.Bytes()
+}
+
+func seedJPEG(seed []byte) []byte {
+	var buf bytes.Buffer
+	_ = jpeg.Encode(&buf, seedImage(seed), &jpeg.Options{Quality: 90})
 	return buf.Bytes()
 }
 
@@ -428,6 +439,14 @@ func TestLiveLarkE2E(t *testing.T) {
 		return nil
 	}
 
+	// Send a message BEFORE starting bcn so its parent is guaranteed absent from local DB
+	// and Step 4 genuinely proves REST get_message quoted-parent backfill.
+	qMarker := randomMarker()
+	prestartOrig, err := driver.send(context.Background(), chatID, "text", map[string]any{"text": qMarker + " prestart original"})
+	if err != nil {
+		t.Fatalf("driver send prestart original: %v", err)
+	}
+
 	// 1. Start node with app_secret_env and verify channel.connection.connected.
 	if err := bcnacceptance.WriteChannelNodeConfig(homeDir, agentID, "Lark Test", "lark", map[string]any{
 		"app_id":         testedID,
@@ -488,16 +507,22 @@ func TestLiveLarkE2E(t *testing.T) {
 		t.Fatalf("reply parent_id = %v, want %v", answer["parent_id"], asked["message_id"])
 	}
 
-	// 4. Quoted parent backfill.
-	qMarker := randomMarker()
-	orig, err := driver.send(context.Background(), chatID, "text", map[string]any{"text": qMarker + " original"})
-	if err != nil {
-		t.Fatalf("driver send original: %v", err)
-	}
-	if _, err := driver.reply(context.Background(), fmt.Sprint(orig["message_id"]), qMarker+" quote", false); err != nil {
+	// 4. Quoted parent backfill for a message sent before bcn started (genuinely absent from local DB).
+	beforeQuote := activeNode.EventCount()
+	if _, err := driver.reply(context.Background(), fmt.Sprint(prestartOrig["message_id"]), qMarker+" quote", false); err != nil {
 		t.Fatalf("driver reply quote: %v", err)
 	}
-	waitPosted(answers(qMarker+" original"), "")
+	if _, err := activeNode.WaitEvent(liveWaitTimeout, beforeQuote, func(ev bcnacceptance.AuditEvent) bool {
+		if ev.Name != "channel.inbound.persisted" {
+			return false
+		}
+		meta := nestedMap(ev.Payload, "metadata")
+		notifies, ok := meta["notifies_runtime"].(bool)
+		return ok && !notifies && strings.Contains(fmt.Sprint(meta["text"]), qMarker+" prestart original")
+	}); err != nil {
+		t.Fatalf("wait quoted backfill persisted: %v\n%s", err, activeNode.LogText())
+	}
+	waitPosted(answers(qMarker+" prestart original"), "")
 
 	// 5. Long Markdown splitting.
 	lMarker := randomMarker()
@@ -555,14 +580,14 @@ func TestLiveLarkE2E(t *testing.T) {
 		t.Fatalf("outbound attachment content mismatch")
 	}
 
-	// 7. Inbound post image download + echo as image.
+	// 7a. Inbound post PNG image download + echo as image.
 	eMarker := randomMarker()
 	seed := make([]byte, 64)
 	_, _ = rand.Read(seed)
 	picture := seedPNG(seed)
-	imgKey, err := driver.uploadImage(context.Background(), picture)
+	imgKey, err := driver.uploadImage(context.Background(), "echo.png", picture)
 	if err != nil {
-		t.Fatalf("driver uploadImage: %v", err)
+		t.Fatalf("driver uploadImage (png): %v", err)
 	}
 	askedEcho, err := driver.send(context.Background(), chatID, "post", map[string]any{
 		"zh_cn": map[string]any{
@@ -574,16 +599,83 @@ func TestLiveLarkE2E(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("driver send post image: %v", err)
+		t.Fatalf("driver send post png: %v", err)
 	}
 	echoed := waitPosted(sentAfter(askedEcho, "image"), "")
 	gotImage, err := driver.download(context.Background(), echoed, "image")
 	if err != nil {
-		t.Fatalf("download echoed image: %v", err)
+		t.Fatalf("download echoed png: %v", err)
 	}
 	if !bytes.Equal(gotImage, picture) {
 		t.Fatalf("echoed PNG bytes mismatch")
 	}
+
+	// 7b. Inbound post JPEG image download + echo (proves response-header MIME/suffix detection, not hardcoded .png).
+	attDir := filepath.Join(wsDir, "attachments")
+	existingAtts := map[string]bool{}
+	if entries, err := os.ReadDir(attDir); err == nil {
+		for _, entry := range entries {
+			existingAtts[entry.Name()] = true
+		}
+	}
+	jMarker := randomMarker()
+	jpegSeed := make([]byte, 64)
+	_, _ = rand.Read(jpegSeed)
+	jpegPicture := seedJPEG(jpegSeed)
+	jpegKey, err := driver.uploadImage(context.Background(), "echo.jpg", jpegPicture)
+	if err != nil {
+		t.Fatalf("driver uploadImage (jpeg): %v", err)
+	}
+	askedJpeg, err := driver.send(context.Background(), chatID, "post", map[string]any{
+		"zh_cn": map[string]any{
+			"title": "",
+			"content": [][]map[string]any{
+				{{"tag": "text", "text": jMarker + " echo"}},
+				{{"tag": "img", "image_key": jpegKey}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("driver send post jpeg: %v", err)
+	}
+	echoedJpeg := waitPosted(sentAfter(askedJpeg, "image"), "")
+	gotJpeg, err := driver.download(context.Background(), echoedJpeg, "image")
+	if err != nil {
+		t.Fatalf("download echoed jpeg: %v", err)
+	}
+	if gotType := http.DetectContentType(gotJpeg); gotType != "image/jpeg" {
+		t.Fatalf("echoed JPEG content type = %q, want image/jpeg", gotType)
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(gotJpeg))
+	if err != nil || cfg.Width != 32 || cfg.Height != 32 {
+		t.Fatalf("echoed JPEG decode config = %+v, err = %v, want 32x32", cfg, err)
+	}
+	entries, err := os.ReadDir(attDir)
+	if err != nil {
+		t.Fatalf("read workspace attachments dir: %v", err)
+	}
+	sawJpegFile := false
+	for _, entry := range entries {
+		if existingAtts[entry.Name()] {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(entry.Name()))
+		if ext == ".jpg" || ext == ".jpeg" {
+			data, readErr := os.ReadFile(filepath.Join(attDir, entry.Name()))
+			if readErr != nil {
+				t.Fatalf("read materialized jpeg %s: %v", entry.Name(), readErr)
+			}
+			if http.DetectContentType(data) == "image/jpeg" {
+				sawJpegFile = true
+			}
+		}
+	}
+	if !sawJpegFile {
+		t.Fatalf("expected newly materialized JPEG attachment with .jpg/.jpeg suffix in %s", attDir)
+	}
+
+	// Note: interactive approval card button callbacks (card.action.trigger -> card update)
+	// cannot be triggered via Feishu OpenAPI by a driver app and require manual button-click verification.
 
 	// 8. Topic thread inherits approved group review.
 	tMarker := randomMarker()

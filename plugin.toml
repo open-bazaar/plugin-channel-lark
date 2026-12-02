@@ -14,6 +14,10 @@ network = [
 attachments = true
 env = ["app_secret"]
 
+[locales]
+en = "locales/en.json"
+zh-CN = "locales/zh-CN.json"
+
 [options.app_id]
 type = "string"
 required = true

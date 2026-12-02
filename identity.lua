@@ -16,11 +16,14 @@ local function validate_identity_text(value, field_name)
 end
 
 local function encode_segment(value)
-	return values.url_quote(value)
+	return bcn.url.quote(value)
 end
 
 local function decode_segment(value)
-	local decoded = values.url_unquote(value)
+	local ok, decoded = pcall(bcn.url.unquote, value)
+	if not ok then
+		errors.raise("ValueError", "Lark provider_thread_id contains a non-canonical segment")
+	end
 	if not utf8.len(decoded) then
 		errors.raise("ValueError", "Lark provider_thread_id contains invalid UTF-8")
 	end
@@ -48,23 +51,33 @@ end
 local ThreadIdentity = {}
 ThreadIdentity.__index = ThreadIdentity
 
+local function new_thread(bot_open_id, chat_id, thread_id, provider_id)
+	return setmetatable({
+		bot_open_id = bot_open_id,
+		chat_id = chat_id,
+		thread_id = thread_id,
+		_provider_id = provider_id,
+	}, ThreadIdentity)
+end
+
 function identity.thread(bot_open_id, chat_id, thread_id)
 	thread_id = thread_id or "0"
 	validate_identity_text(bot_open_id, "Lark bot open_id")
 	validate_identity_text(chat_id, "Lark chat_id")
 	validate_identity_text(thread_id, "Lark thread_id")
-	return setmetatable({
-		bot_open_id = bot_open_id,
-		chat_id = chat_id,
-		thread_id = thread_id,
-	}, ThreadIdentity)
+	return new_thread(bot_open_id, chat_id, thread_id, nil)
 end
 
 function ThreadIdentity:provider_thread_id()
-	return string.format("lark:bot:%s:chat:%s:thread:%s",
-		encode_segment(self.bot_open_id),
-		encode_segment(self.chat_id),
-		encode_segment(self.thread_id))
+	local pid = self._provider_id
+	if pid == nil then
+		pid = string.format("lark:bot:%s:chat:%s:thread:%s",
+			encode_segment(self.bot_open_id),
+			encode_segment(self.chat_id),
+			encode_segment(self.thread_id))
+		self._provider_id = pid
+	end
+	return pid
 end
 
 function ThreadIdentity:channel_session_id()
@@ -88,27 +101,20 @@ end
 
 function identity.parse_provider_thread_id(value, bot_open_id)
 	validate_identity_text(value, "Lark provider_thread_id")
-	local parts = {}
-	local start = 1
-	while true do
-		local pos = value:find(":", start, true)
-		if not pos then
-			parts[#parts + 1] = value:sub(start)
-			break
-		end
-		parts[#parts + 1] = value:sub(start, pos - 1)
-		start = pos + 1
-	end
-	if #parts ~= 7 or parts[1] ~= "lark" or parts[2] ~= "bot" or parts[4] ~= "chat" or parts[6] ~= "thread" then
+	local raw_bot, raw_chat, raw_thread = value:match("^lark:bot:([^:]+):chat:([^:]+):thread:([^:]+)$")
+	if raw_bot == nil then
 		errors.raise("ValueError", "Lark provider_thread_id has invalid format")
 	end
-	local bot = decode_segment(parts[3])
-	local chat = decode_segment(parts[5])
-	local thread = decode_segment(parts[7])
+	local bot = decode_segment(raw_bot)
+	local chat = decode_segment(raw_chat)
+	local thread = decode_segment(raw_thread)
 	if bot_open_id ~= nil and bot ~= bot_open_id then
 		errors.raise("ValueError", "Lark provider_thread_id belongs to another bot")
 	end
-	return identity.thread(bot, chat, thread)
+	validate_identity_text(bot, "Lark bot open_id")
+	validate_identity_text(chat, "Lark chat_id")
+	validate_identity_text(thread, "Lark thread_id")
+	return new_thread(bot, chat, thread, value)
 end
 
 function identity.parse_bot_info(payload)
