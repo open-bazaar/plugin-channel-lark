@@ -1,0 +1,26 @@
+{
+  "openings": [
+    "root"
+  ],
+  "scenarios": [
+    "reply",
+    "long-message",
+    "attachment-out",
+    "topic-inheritance",
+    "direct-secret",
+    "attachment-png",
+    "attachment-jpeg",
+    "topic-reply",
+    "quote-backfill",
+    "reconnect"
+  ],
+  "unavailable": {
+    "attachment-file": "The current live driver sends inbound post images; outbound files are covered by attachment-out.",
+    "edit": "The live driver has no message edit operation.",
+    "dm": "The live fixture currently provisions a group chat only.",
+    "quote": "Covered by the stronger quote-backfill scenario.",
+    "disconnect": "Connection loss is recoverable on this platform; reconnect is exercised.",
+    "card-display": "Approval requests require real human input; this driver only sends peer-bot messages.",
+    "card-action": "Feishu OpenAPI does not let a peer bot click approval-card buttons."
+  }
+}
