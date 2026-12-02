@@ -243,12 +243,16 @@ func renderedPost(item map[string]any) string {
 	bodyMap, _ := item["body"].(map[string]any)
 	rawContent, _ := bodyMap["content"].(string)
 	var post struct {
+		Text    string `json:"text"`
 		Content [][]struct {
 			Text string `json:"text"`
 		} `json:"content"`
 	}
 	if err := json.Unmarshal([]byte(rawContent), &post); err != nil {
 		return rawContent
+	}
+	if fmt.Sprint(item["msg_type"]) == "text" {
+		return post.Text
 	}
 	rows := make([]string, 0, len(post.Content))
 	for _, row := range post.Content {
