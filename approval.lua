@@ -96,6 +96,22 @@ local function build_card(request, token, status)
 	}
 end
 
+local BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+-- token_urlsafe_18 matches Python's secrets.token_urlsafe(18): 18 random bytes -> 24 base64url chars.
+local function token_urlsafe_18()
+	local hex = bcn.sha256(bcn.uuid.v7() .. bcn.uuid.v7())
+	local out = {}
+	for i = 1, 36, 6 do
+		local n = tonumber(hex:sub(i, i + 5), 16)
+		for shift = 18, 0, -6 do
+			local index = (n >> shift) & 63
+			out[#out + 1] = BASE64URL:sub(index + 1, index + 1)
+		end
+	end
+	return table.concat(out)
+end
+
 local function toast_payload(text, kind)
 	local toast = bcn.json.encode({ toast = { type = kind, content = text } })
 	return bcn.json.encode({ code = 200, data = values.base64_encode(toast) })
@@ -224,7 +240,7 @@ function Approvals:request(req, anchor, timeout_ms)
 	end
 	local started_ms = bcn.monotonic_ms()
 	local deadline_ms = started_ms + math.ceil(timeout_ms)
-	local token = bcn.random_token(18)
+	local token = token_urlsafe_18()
 	local pending = {
 		request = req,
 		token = token,
