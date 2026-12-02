@@ -11,7 +11,8 @@ local api = {}
 local MAX_ERROR_MESSAGE <const> = 256
 local TOKEN_REFRESH_MARGIN_MS <const> = 600000
 local TOKEN_TIMEOUT_MS <const> = 60000
-local RESOURCE_TIMEOUT_MS <const> = 60000
+local CONNECT_TIMEOUT_MS <const> = 10000
+local RESOURCE_READ_TIMEOUT_MS <const> = 60000
 
 local DEFAULT_CLIENT_CONFIG = {
 	ping_interval = 120,
@@ -158,6 +159,7 @@ function Api:request_json(method, http_method, path, timeout_ms, headers, json_b
 		headers = headers,
 		body = body_str,
 		timeout_ms = timeout_ms,
+		connect_timeout_ms = CONNECT_TIMEOUT_MS,
 	})
 	if not ok then
 		error(api.transport_error(method, transport_kind(resp)), 0)
@@ -388,6 +390,7 @@ function Api:upload_multipart(method, path, field, fields, file_path, stamp, fil
 		content_type = media_type,
 		stamp = stamp,
 		timeout_ms = math.ceil(remaining),
+		connect_timeout_ms = CONNECT_TIMEOUT_MS,
 	})
 	if not ok then
 		local code = errors.io_code(resp)
@@ -426,7 +429,7 @@ function Api:upload_file(file_path, stamp, file_type, filename, media_type, time
 end
 
 function Api:download_resource(message_id, file_key, resource_type, attachment_id, name, kind, media_type)
-	self:tenant_access_token("message_resource", RESOURCE_TIMEOUT_MS)
+	self:tenant_access_token("message_resource", TOKEN_TIMEOUT_MS)
 	local headers = self.auth_headers
 	local url = string.format("%s/open-apis/im/v1/messages/%s/resources/%s?type=%s",
 		self.base_url,
@@ -440,7 +443,8 @@ function Api:download_resource(message_id, file_key, resource_type, attachment_i
 		name = name,
 		kind = kind,
 		media_type = media_type,
-		timeout_ms = RESOURCE_TIMEOUT_MS,
+		connect_timeout_ms = CONNECT_TIMEOUT_MS,
+		read_timeout_ms = RESOURCE_READ_TIMEOUT_MS,
 	})
 	if not ok then
 		if errors.io_code(result) == "http_status" and values.int(result.status) then

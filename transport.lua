@@ -22,6 +22,7 @@ local MESSAGE_PING <const> = "ping"
 local MESSAGE_PONG <const> = "pong"
 
 local FRAGMENT_EXPIRY_MS <const> = 5000
+local CONNECT_TIMEOUT_MS <const> = 10000
 local RECONNECT_ENDPOINT_TIMEOUT_MS <const> = 30000
 local STARTUP_RETRY_MS <const> = 250
 local STATUS_OK_PAYLOAD <const> = bcn.json.encode({ code = 200 })
@@ -216,8 +217,7 @@ function Transport:run(startup_deadline_ms)
 				or RECONNECT_ENDPOINT_TIMEOUT_MS
 			local endpoint = self.api:get_endpoint(endpoint_timeout)
 			self.endpoint = endpoint
-			local ws_timeout = first and math.max(1, startup_deadline_ms - bcn.monotonic_ms())
-				or RECONNECT_ENDPOINT_TIMEOUT_MS
+			local ws_timeout = first and math.max(1, startup_deadline_ms - bcn.monotonic_ms()) or nil
 			self:serve(endpoint, ws_timeout)
 			if not self.stopping then
 				error(api.transport_error("websocket", "closed"), 0)
@@ -271,8 +271,12 @@ function Transport:read_loop(ws)
 	end
 end
 
-function Transport:serve(endpoint, connect_timeout_ms)
-	local ok, ws = pcall(websocket.connect, endpoint.url, { timeout_ms = math.ceil(connect_timeout_ms) })
+function Transport:serve(endpoint, startup_timeout_ms)
+	local ws_opts = { connect_timeout_ms = CONNECT_TIMEOUT_MS }
+	if startup_timeout_ms ~= nil then
+		ws_opts.timeout_ms = math.ceil(startup_timeout_ms)
+	end
+	local ok, ws = pcall(websocket.connect, endpoint.url, ws_opts)
 	if not ok then
 		local kind = errors.io_code(ws) == "timeout" and "TimeoutError" or "ClientError"
 		error(api.transport_error("websocket", kind), 0)

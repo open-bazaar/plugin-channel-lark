@@ -133,19 +133,14 @@ local function resolve(pending, result)
 	end
 end
 
-local function await_decision(pending, deadline_ms)
-	if pending.result ~= nil then
-		return pending.result
-	end
-	local remaining = deadline_ms - bcn.monotonic_ms()
-	if remaining <= 0 then
-		return nil
-	end
+local function await_decision(pending)
 	local co = coroutine.running()
-	pending.waiter = co
-	bcn.sleep(math.min(remaining, bcn.timer_max_delay_ms), co)
-	if pending.waiter == co then
-		pending.waiter = nil
+	while pending.result == nil do
+		pending.waiter = co
+		bcn.wait(co)
+		if pending.waiter == co then
+			pending.waiter = nil
+		end
 	end
 	return pending.result
 end
@@ -193,9 +188,8 @@ function Approvals:join(ms)
 	end
 end
 
-local function request_inner(self, req, anchor, token, thread, pending, deadline_ms)
+local function request_inner(self, req, anchor, token, thread, pending, send_timeout)
 	local card_json = bcn.json.encode(build_card(req, token, nil))
-	local send_timeout = math.max(1, deadline_ms - bcn.monotonic_ms())
 	local sent
 	if anchor ~= nil then
 		sent = self.api:reply_message(anchor, "interactive", card_json, thread.thread_id ~= "0", token, send_timeout)
@@ -207,7 +201,7 @@ local function request_inner(self, req, anchor, token, thread, pending, deadline
 		pending.chat_id = sent.chat_id
 	end
 	pending.message_id = sent.message_id
-	return await_decision(pending, deadline_ms)
+	return await_decision(pending)
 end
 
 function Approvals:request(req, anchor, timeout_ms)
@@ -224,8 +218,7 @@ function Approvals:request(req, anchor, timeout_ms)
 	if thread.thread_id ~= "0" and anchor == nil then
 		errors.raise("ValueError", "Lark approval requires a topic reply anchor")
 	end
-	local started_ms = bcn.monotonic_ms()
-	local deadline_ms = started_ms + math.ceil(timeout_ms)
+	local send_timeout = math.ceil(timeout_ms)
 	local token = bcn.random_token(18)
 	local pending = {
 		request = req,
@@ -238,22 +231,12 @@ function Approvals:request(req, anchor, timeout_ms)
 	}
 	self.pending[token] = pending
 
-	local ok, result = pcall(request_inner, self, req, anchor, token, thread, pending, deadline_ms)
+	local ok, result = pcall(request_inner, self, req, anchor, token, thread, pending, send_timeout)
 	if self.pending[token] == pending then
 		self.pending[token] = nil
 	end
 	if not ok then
 		error(result, 0)
-	end
-	if result == nil then
-		self:close_card(pending, bcn.locale.t("approval.expired"))
-		return {
-			request_id = request_id,
-			decision = "rejected",
-			scope = "once",
-			decided_at_ms = bcn.now(),
-			reason = "timeout",
-		}
 	end
 	return result
 end
