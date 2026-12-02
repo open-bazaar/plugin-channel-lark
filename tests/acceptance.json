@@ -20,7 +20,7 @@
     "dm": "The live fixture currently provisions a group chat only.",
     "quote": "Covered by the stronger quote-backfill scenario.",
     "disconnect": "Connection loss is recoverable on this platform; reconnect is exercised.",
-    "card-display": "The real driver has not yet implemented approval card decoding.",
+    "card-display": "Approval requests require real human input; this driver only sends peer-bot messages.",
     "card-action": "Feishu OpenAPI does not let a peer bot click approval-card buttons."
   }
 }
