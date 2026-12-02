@@ -48,16 +48,20 @@ function content.safe_filename(value, fallback)
 end
 
 function content.parse_mentions(raw)
-	if not values.list(raw) then
-		return {}
+	if not values.list(raw) or #raw == 0 then
+		return values.EMPTY
 	end
-	local mentions = {}
-	for _, item in ipairs(raw) do
+	local mentions = nil
+	for i = 1, #raw do
+		local item = raw[i]
 		if values.map(item) then
 			local key = content.provider_text(item.key)
 			if key ~= nil then
 				local mid = item.id
 				local open_id = values.map(mid) and content.provider_text(mid.open_id) or nil
+				if mentions == nil then
+					mentions = {}
+				end
 				mentions[key] = {
 					key = key,
 					open_id = open_id,
@@ -66,7 +70,7 @@ function content.parse_mentions(raw)
 			end
 		end
 	end
-	return mentions
+	return mentions or values.EMPTY
 end
 
 local function by_longer_key(a, b)
@@ -76,17 +80,32 @@ local function by_longer_key(a, b)
 	return a < b
 end
 
-local function replace_mentions(text, mentions, bot_open_id)
-	if next(mentions) == nil then
-		return text
+local function sorted_mention_keys(mentions)
+	local k = next(mentions)
+	if k == nil or next(mentions, k) == nil then
+		return nil
 	end
 	local keys = {}
-	for k in pairs(mentions) do
-		keys[#keys + 1] = k
+	for key in pairs(mentions) do
+		keys[#keys + 1] = key
 	end
 	table.sort(keys, by_longer_key)
+	return keys
+end
+
+local function replace_mentions(text, mentions, bot_open_id, sorted_keys)
+	local k, first = next(mentions)
+	if k == nil then
+		return text
+	end
+	if next(mentions, k) == nil then
+		local rep = first.open_id == bot_open_id and "" or ("@" .. first.display_name)
+		return values.replace(text, k, rep)
+	end
+	local keys = sorted_keys or sorted_mention_keys(mentions)
 	local rendered = text
-	for _, key in ipairs(keys) do
+	for i = 1, #keys do
+		local key = keys[i]
 		local mention = mentions[key]
 		local rep = mention.open_id == bot_open_id and "" or ("@" .. mention.display_name)
 		rendered = values.replace(rendered, key, rep)
@@ -99,11 +118,11 @@ local function decode_content(raw)
 		return raw, false
 	end
 	if not values.str(raw) then
-		return {}, true
+		return values.EMPTY, true
 	end
 	local ok, decoded = pcall(bcn.json.decode, raw)
 	if not ok then
-		return {}, true
+		return values.EMPTY, true
 	end
 	return decoded, not values.map(decoded)
 end
@@ -202,14 +221,14 @@ local BLOCK_TAGS = { title = true, paragraph = true, p = true, li = true, list =
 
 local render_post
 
-local function render_tag(node, tag, mentions, bot_open_id, resources)
+local function render_tag(node, tag, mentions, bot_open_id, resources, sorted_keys)
 	if TEXT_TAGS[tag] then
 		local text = values.str(node.text) and node.text or ""
-		return replace_mentions(text, mentions, bot_open_id)
+		return replace_mentions(text, mentions, bot_open_id, sorted_keys)
 	end
 	if tag == "a" or tag == "link" then
 		local label_src = values.truthy(node.text) and node.text or (values.truthy(node.content) and node.content or "")
-		local label = render_post(label_src, mentions, bot_open_id, resources)
+		local label = render_post(label_src, mentions, bot_open_id, resources, sorted_keys)
 		local href = values.truthy(node.href) and node.href or node.url
 		if values.str(href) and href ~= "" then
 			return label ~= "" and (label .. " (" .. href .. ")") or href
@@ -232,21 +251,28 @@ local function render_tag(node, tag, mentions, bot_open_id, resources)
 	if values.null(children) then
 		children = node.text
 	end
-	local rendered = render_post(children, mentions, bot_open_id, resources)
+	local rendered = render_post(children, mentions, bot_open_id, resources, sorted_keys)
 	if BLOCK_TAGS[tag] then
 		return rendered .. "\n"
 	end
 	return rendered
 end
 
-render_post = function(value, mentions, bot_open_id, resources)
+render_post = function(value, mentions, bot_open_id, resources, sorted_keys)
 	if values.str(value) then
-		return replace_mentions(value, mentions, bot_open_id)
+		return replace_mentions(value, mentions, bot_open_id, sorted_keys)
 	end
 	if values.list(value) then
-		local out = {}
-		for i, child in ipairs(value) do
-			out[i] = render_post(child, mentions, bot_open_id, resources)
+		local n = #value
+		if n == 0 then
+			return ""
+		end
+		if n == 1 then
+			return render_post(value[1], mentions, bot_open_id, resources, sorted_keys)
+		end
+		local out = table.create(n, 0)
+		for i = 1, n do
+			out[i] = render_post(value[i], mentions, bot_open_id, resources, sorted_keys)
 		end
 		return table.concat(out)
 	end
@@ -255,34 +281,57 @@ render_post = function(value, mentions, bot_open_id, resources)
 	end
 	local tag = value.tag
 	if values.str(tag) then
-		return render_tag(value, tag, mentions, bot_open_id, resources)
+		return render_tag(value, tag, mentions, bot_open_id, resources, sorted_keys)
 	end
-	local parts = {}
+	local title_part
 	if not values.null(value.title) then
-		parts[#parts + 1] = render_post(value.title, mentions, bot_open_id, resources)
+		title_part = render_post(value.title, mentions, bot_open_id, resources, sorted_keys)
 	end
 	local body = value.content
+	local body_part
 	if values.list(body) then
-		local rows = {}
-		for i, row in ipairs(body) do
-			rows[i] = render_post(row, mentions, bot_open_id, resources)
+		local n = #body
+		if n == 0 then
+			body_part = ""
+		elseif n == 1 then
+			body_part = render_post(body[1], mentions, bot_open_id, resources, sorted_keys)
+		else
+			local rows = table.create(n, 0)
+			for i = 1, n do
+				rows[i] = render_post(body[i], mentions, bot_open_id, resources, sorted_keys)
+			end
+			body_part = table.concat(rows, "\n")
 		end
-		parts[#parts + 1] = table.concat(rows, "\n")
 	elseif not values.null(body) then
-		parts[#parts + 1] = render_post(body, mentions, bot_open_id, resources)
+		body_part = render_post(body, mentions, bot_open_id, resources, sorted_keys)
 	end
-	if #parts > 0 then
-		return table.concat(parts, "\n")
+	if title_part ~= nil and body_part ~= nil then
+		return title_part .. "\n" .. body_part
+	end
+	if title_part ~= nil then
+		return title_part
+	end
+	if body_part ~= nil then
+		return body_part
 	end
 	if values.str(value.text) then
-		return replace_mentions(value.text, mentions, bot_open_id)
+		return replace_mentions(value.text, mentions, bot_open_id, sorted_keys)
 	end
 	return ""
 end
 
 local function unique_resources(resources)
-	local unique, seen = {}, {}
-	for _, res in ipairs(resources) do
+	local n = #resources
+	if n == 0 then
+		return values.EMPTY
+	end
+	if n == 1 then
+		return resources
+	end
+	local unique = table.create(n, 0)
+	local seen = table.create(0, n)
+	for i = 1, n do
+		local res = resources[i]
 		local k = tostring(res.file_key or "") .. "\0" .. res.resource_type
 		if not seen[k] then
 			seen[k] = true
@@ -300,20 +349,21 @@ function content.project_content(message_type, raw_content, mentions, bot_open_i
 			return {
 				message_type = "text",
 				body = "[invalid lark content: text]",
-				resources = {},
+				resources = values.EMPTY,
 				content_error = true,
 			}
 		end
 		return {
 			message_type = "text",
 			body = values.strip(replace_mentions(text, mentions, bot_open_id)),
-			resources = {},
+			resources = values.EMPTY,
 			content_error = content_error,
 		}
 	end
 	if message_type == "post" then
 		local resources = {}
-		local body = values.strip(render_post(select_post_locale(value), mentions, bot_open_id, resources))
+		local sorted_keys = sorted_mention_keys(mentions)
+		local body = values.strip(render_post(select_post_locale(value), mentions, bot_open_id, resources, sorted_keys))
 		return {
 			message_type = "post",
 			body = body ~= "" and body or "[lark post]",
@@ -333,7 +383,7 @@ function content.project_content(message_type, raw_content, mentions, bot_open_i
 	return {
 		message_type = "unsupported:" .. message_type,
 		body = "[unsupported lark message type: " .. message_type .. "]",
-		resources = {},
+		resources = values.EMPTY,
 		content_error = content_error,
 	}
 end

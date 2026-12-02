@@ -8,10 +8,19 @@ local values = require "values"
 
 local api = {}
 
-local MAX_ERROR_MESSAGE = 256
-local TOKEN_REFRESH_MARGIN_MS = 600000
-local TOKEN_TIMEOUT_MS = 60000
-local RESOURCE_TIMEOUT_MS = 60000
+local MAX_ERROR_MESSAGE <const> = 256
+local TOKEN_REFRESH_MARGIN_MS <const> = 600000
+local TOKEN_TIMEOUT_MS <const> = 60000
+local RESOURCE_TIMEOUT_MS <const> = 60000
+
+local DEFAULT_CLIENT_CONFIG = {
+	ping_interval = 120,
+	reconnect_count = -1,
+	reconnect_interval = 120,
+	reconnect_nonce = 30,
+}
+local JSON_HEADERS = { ["Content-Type"] = "application/json" }
+local IMAGE_UPLOAD_FIELDS = { image_type = "message" }
 
 function api.api_error(method, http_status, provider_code, message)
 	local clipped = values.prefix(message, MAX_ERROR_MESSAGE)
@@ -39,15 +48,15 @@ local function transport_kind(err)
 end
 
 function api.client_config(payload)
+	if not values.map(payload) then
+		return DEFAULT_CLIENT_CONFIG
+	end
 	local cfg = {
 		ping_interval = 120,
 		reconnect_count = -1,
 		reconnect_interval = 120,
 		reconnect_nonce = 30,
 	}
-	if not values.map(payload) then
-		return cfg
-	end
 	if values.int(payload.PingInterval) then
 		cfg.ping_interval = payload.PingInterval
 	end
@@ -87,14 +96,6 @@ local function response_id(body, method, field_name)
 	return v
 end
 
-local function query_suffix(params)
-	if params == nil then
-		return ""
-	end
-	local encoded = bcn.url.query_encode(params)
-	return encoded ~= "" and ("?" .. encoded) or ""
-end
-
 local function query_text(list, field_name)
 	if list == nil or #list ~= 1 or list[1] == "" then
 		errors.raise("ValueError", "Lark endpoint is missing " .. field_name)
@@ -111,6 +112,8 @@ function api.new(app_id, app_secret, base_url)
 		app_secret = app_secret,
 		base_url = (base_url:gsub("/+$", "")),
 		token = nil,
+		auth_headers = nil,
+		json_auth_headers = nil,
 		refresh_at_ms = 0,
 		refreshing = false,
 		refresh_waiters = {},
@@ -135,29 +138,23 @@ function Api:check_provider_result(body, method)
 	end
 end
 
-function Api:request_json(method, http_method, path, opts)
-	opts = opts or values.EMPTY
-	local timeout_ms = opts.timeout_ms
+function Api:request_json(method, http_method, path, timeout_ms, headers, json_body)
 	if timeout_ms ~= nil then
 		timeout_ms = math.ceil(timeout_ms)
 		if timeout_ms <= 0 then
 			error(api.transport_error(method, "TimeoutError"), 0)
 		end
 	end
-	local headers = {}
-	if opts.headers then
-		for k, v in pairs(opts.headers) do
-			headers[k] = v
-		end
-	end
 	local body_str
-	if opts.json_body ~= nil then
-		headers["Content-Type"] = "application/json"
-		body_str = bcn.json.encode(opts.json_body)
+	if json_body ~= nil then
+		body_str = bcn.json.encode(json_body)
+		if headers == nil then
+			headers = JSON_HEADERS
+		end
 	end
 	local ok, resp = pcall(http.request, {
 		method = http_method,
-		url = self.base_url .. path .. query_suffix(opts.params),
+		url = self.base_url .. path,
 		headers = headers,
 		body = body_str,
 		timeout_ms = timeout_ms,
@@ -179,11 +176,15 @@ function Api:request_json(method, http_method, path, opts)
 end
 
 function Api:refresh_token()
-	local issued_ms = bcn.now()
-	local body = self:request_json("tenant_access_token", "POST", "/open-apis/auth/v3/tenant_access_token/internal", {
-		timeout_ms = TOKEN_TIMEOUT_MS,
-		json_body = { app_id = self.app_id, app_secret = self.app_secret },
-	})
+	local issued_ms = bcn.monotonic_ms()
+	local body = self:request_json(
+		"tenant_access_token",
+		"POST",
+		"/open-apis/auth/v3/tenant_access_token/internal",
+		TOKEN_TIMEOUT_MS,
+		JSON_HEADERS,
+		{ app_id = self.app_id, app_secret = self.app_secret }
+	)
 	self:check_provider_result(body, "tenant_access_token")
 	local token = body.tenant_access_token
 	local expire = body.expire
@@ -194,14 +195,17 @@ function Api:refresh_token()
 		error(api.api_error("tenant_access_token", 200, 0, "provider response contains an invalid expiry"), 0)
 	end
 	local margin_ms = math.min(TOKEN_REFRESH_MARGIN_MS, math.max(1000, expire * 500))
+	local auth = "Bearer " .. token
 	self.token = token
+	self.auth_headers = { Authorization = auth }
+	self.json_auth_headers = { Authorization = auth, ["Content-Type"] = "application/json" }
 	self.refresh_at_ms = issued_ms + expire * 1000 - margin_ms
 	return token
 end
 
 -- tenant_access_token returns the cached token, deduplicating concurrent refreshes.
 function Api:tenant_access_token(method, timeout_ms)
-	if self.token ~= nil and bcn.now() < self.refresh_at_ms then
+	if self.token ~= nil and bcn.monotonic_ms() < self.refresh_at_ms then
 		return self.token
 	end
 	if not self.refreshing then
@@ -211,39 +215,34 @@ function Api:tenant_access_token(method, timeout_ms)
 			self.refreshing = false
 			local waiters = self.refresh_waiters
 			self.refresh_waiters = {}
-			for _, w in ipairs(waiters) do
+			for i = 1, #waiters do
+				local w = waiters[i]
 				if not w.done then
 					w.done = true
 					w.ok = ok
 					w.res = res
-					bcn.wakeup(w)
+					bcn.wakeup(w.co)
 				end
 			end
 		end)
 	end
-	local waiter = { done = false }
+	local co = coroutine.running()
+	local waiter = { co = co, done = false }
 	self.refresh_waiters[#self.refresh_waiters + 1] = waiter
-	local timer
-	if timeout_ms ~= nil then
-		if timeout_ms <= 0 then
-			waiter.done = true
-			error(api.transport_error(method or "tenant_access_token", "TimeoutError"), 0)
-		end
-		timer = bcn.timeout(timeout_ms, function()
-			if not waiter.done then
+	if not waiter.done then
+		if timeout_ms ~= nil then
+			local wait_ms = math.ceil(timeout_ms)
+			if wait_ms <= 0 then
 				waiter.done = true
-				waiter.timed_out = true
-				bcn.wakeup(waiter)
+				error(api.transport_error(method or "tenant_access_token", "TimeoutError"), 0)
 			end
-		end)
+			bcn.sleep(math.min(wait_ms, bcn.timer_max_delay_ms), co)
+		else
+			bcn.wait(co)
+		end
 	end
 	if not waiter.done then
-		bcn.wait(waiter)
-	end
-	if timer ~= nil then
-		timer.cancel()
-	end
-	if waiter.timed_out then
+		waiter.done = true
 		error(api.transport_error(method or "tenant_access_token", "TimeoutError"), 0)
 	end
 	if not waiter.ok then
@@ -252,29 +251,28 @@ function Api:tenant_access_token(method, timeout_ms)
 	return waiter.res
 end
 
-function Api:call(method, http_method, path, timeout_ms, opts)
-	opts = opts or values.EMPTY
+function Api:call(method, http_method, path, timeout_ms, json_body)
 	local deadline = bcn.monotonic_ms() + timeout_ms
-	local token = self:tenant_access_token(method, timeout_ms)
+	self:tenant_access_token(method, timeout_ms)
+	local headers = json_body ~= nil and self.json_auth_headers or self.auth_headers
 	local remaining = deadline - bcn.monotonic_ms()
 	if remaining <= 0 then
 		error(api.transport_error(method, "TimeoutError"), 0)
 	end
-	local body = self:request_json(method, http_method, path, {
-		timeout_ms = remaining,
-		params = opts.params,
-		json_body = opts.json_body,
-		headers = { Authorization = "Bearer " .. token },
-	})
+	local body = self:request_json(method, http_method, path, remaining, headers, json_body)
 	self:check_provider_result(body, method)
 	return body
 end
 
 function Api:get_endpoint(timeout_ms)
-	local body = self:request_json("ws_endpoint", "POST", "/callback/ws/endpoint", {
-		timeout_ms = timeout_ms,
-		json_body = { AppID = self.app_id, AppSecret = self.app_secret },
-	})
+	local body = self:request_json(
+		"ws_endpoint",
+		"POST",
+		"/callback/ws/endpoint",
+		timeout_ms,
+		JSON_HEADERS,
+		{ AppID = self.app_id, AppSecret = self.app_secret }
+	)
 	self:check_provider_result(body, "ws_endpoint")
 	local data = body.data
 	if not values.map(data) then
@@ -309,9 +307,8 @@ function Api:get_bot_info(timeout_ms)
 end
 
 function Api:get_user(open_id, timeout_ms)
-	return self:call("contact_user", "GET", "/open-apis/contact/v3/users/" .. bcn.url.quote(open_id), timeout_ms, {
-		params = { user_id_type = "open_id" },
-	})
+	return self:call("contact_user", "GET",
+		"/open-apis/contact/v3/users/" .. bcn.url.quote(open_id) .. "?user_id_type=open_id", timeout_ms)
 end
 
 function Api:get_chat(chat_id, timeout_ms)
@@ -319,21 +316,18 @@ function Api:get_chat(chat_id, timeout_ms)
 end
 
 function Api:get_message(message_id, timeout_ms)
-	return self:call("message_get", "GET", "/open-apis/im/v1/messages/" .. bcn.url.quote(message_id), timeout_ms, {
-		params = { user_id_type = "open_id" },
-	})
+	return self:call("message_get", "GET",
+		"/open-apis/im/v1/messages/" .. bcn.url.quote(message_id) .. "?user_id_type=open_id", timeout_ms)
 end
 
 function Api:send_message(receive_id, receive_id_type, message_type, content, uuid, timeout_ms)
-	local body = self:call("message_create", "POST", "/open-apis/im/v1/messages", timeout_ms, {
-		params = { receive_id_type = receive_id_type },
-		json_body = {
+	local body = self:call("message_create", "POST",
+		"/open-apis/im/v1/messages?receive_id_type=" .. bcn.url.quote(receive_id_type), timeout_ms, {
 			receive_id = receive_id,
 			msg_type = message_type,
 			content = content,
 			uuid = uuid,
-		},
-	})
+		})
 	return {
 		message_id = response_id(body, "message_create", "message_id"),
 		chat_id = optional_response_text(body, "chat_id"),
@@ -341,14 +335,12 @@ function Api:send_message(receive_id, receive_id_type, message_type, content, uu
 end
 
 function Api:reply_message(message_id, message_type, content, reply_in_thread, uuid, timeout_ms)
-	local body = self:call("message_reply", "POST", "/open-apis/im/v1/messages/" .. bcn.url.quote(message_id) .. "/reply",
-		timeout_ms, {
-			json_body = {
-				msg_type = message_type,
-				content = content,
-				reply_in_thread = reply_in_thread == true,
-				uuid = uuid,
-			},
+	local body = self:call("message_reply", "POST",
+		"/open-apis/im/v1/messages/" .. bcn.url.quote(message_id) .. "/reply", timeout_ms, {
+			msg_type = message_type,
+			content = content,
+			reply_in_thread = reply_in_thread == true,
+			uuid = uuid,
 		})
 	return {
 		message_id = response_id(body, "message_reply", "message_id"),
@@ -359,26 +351,28 @@ end
 function Api:create_reaction(message_id, emoji_type, timeout_ms)
 	local body = self:call("message_reaction_create", "POST",
 		"/open-apis/im/v1/messages/" .. bcn.url.quote(message_id) .. "/reactions", timeout_ms, {
-			json_body = { reaction_type = { emoji_type = emoji_type } },
+			reaction_type = { emoji_type = emoji_type },
 		})
 	return response_id(body, "message_reaction_create", "reaction_id")
 end
 
 function Api:update_card(token, card, timeout_ms)
 	self:call("card_update", "POST", "/open-apis/interactive/v1/card/update", timeout_ms, {
-		json_body = { token = token, card = card },
+		token = token,
+		card = card,
 	})
 end
 
 function Api:patch_card(message_id, card, timeout_ms)
 	self:call("message_patch", "PATCH", "/open-apis/im/v1/messages/" .. bcn.url.quote(message_id), timeout_ms, {
-		json_body = { content = bcn.json.encode(card) },
+		content = bcn.json.encode(card),
 	})
 end
 
 function Api:upload_multipart(method, path, field, fields, file_path, stamp, filename, media_type, timeout_ms)
 	local deadline = bcn.monotonic_ms() + timeout_ms
-	local token = self:tenant_access_token(method, timeout_ms)
+	self:tenant_access_token(method, timeout_ms)
+	local headers = self.auth_headers
 	local remaining = deadline - bcn.monotonic_ms()
 	if remaining <= 0 then
 		error(api.transport_error(method, "TimeoutError"), 0)
@@ -387,13 +381,13 @@ function Api:upload_multipart(method, path, field, fields, file_path, stamp, fil
 		path = file_path,
 		url = self.base_url .. path,
 		method = "POST",
-		headers = { Authorization = "Bearer " .. token },
+		headers = headers,
 		field = field,
 		fields = fields,
 		name = filename,
 		content_type = media_type,
 		stamp = stamp,
-		timeout_ms = remaining,
+		timeout_ms = math.ceil(remaining),
 	})
 	if not ok then
 		local code = errors.io_code(resp)
@@ -421,7 +415,7 @@ end
 
 function Api:upload_image(file_path, stamp, filename, media_type, timeout_ms)
 	local body = self:upload_multipart("image_upload", "/open-apis/im/v1/images", "image",
-		{ image_type = "message" }, file_path, stamp, filename, media_type, timeout_ms)
+		IMAGE_UPLOAD_FIELDS, file_path, stamp, filename, media_type, timeout_ms)
 	return response_id(body, "image_upload", "image_key")
 end
 
@@ -431,20 +425,21 @@ function Api:upload_file(file_path, stamp, file_type, filename, media_type, time
 	return response_id(body, "file_upload", "file_key")
 end
 
-function Api:download_resource(message_id, file_key, resource_type, opts)
-	local token = self:tenant_access_token("message_resource", RESOURCE_TIMEOUT_MS)
-	local url = string.format("%s/open-apis/im/v1/messages/%s/resources/%s?%s",
+function Api:download_resource(message_id, file_key, resource_type, attachment_id, name, kind, media_type)
+	self:tenant_access_token("message_resource", RESOURCE_TIMEOUT_MS)
+	local headers = self.auth_headers
+	local url = string.format("%s/open-apis/im/v1/messages/%s/resources/%s?type=%s",
 		self.base_url,
 		bcn.url.quote(message_id),
 		bcn.url.quote(file_key),
-		bcn.url.query_encode({ type = resource_type }))
+		bcn.url.quote(resource_type))
 	local ok, result = pcall(attachments.download, {
 		url = url,
-		headers = { Authorization = "Bearer " .. token },
-		attachment_id = opts.attachment_id,
-		name = opts.name,
-		kind = opts.kind,
-		media_type = opts.media_type,
+		headers = headers,
+		attachment_id = attachment_id,
+		name = name,
+		kind = kind,
+		media_type = media_type,
 		timeout_ms = RESOURCE_TIMEOUT_MS,
 	})
 	if not ok then

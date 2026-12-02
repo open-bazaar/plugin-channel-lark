@@ -9,21 +9,27 @@ local values = require "values"
 
 local transport = {}
 
-local CONTROL_METHOD = 0
-local DATA_METHOD = 1
-local HEADER_TYPE = "type"
-local HEADER_MESSAGE_ID = "message_id"
-local HEADER_SUM = "sum"
-local HEADER_SEQ = "seq"
-local HEADER_BIZ_RT = "biz_rt"
-local MESSAGE_EVENT = "event"
-local MESSAGE_CARD = "card"
-local MESSAGE_PING = "ping"
-local MESSAGE_PONG = "pong"
+local CONTROL_METHOD <const> = 0
+local DATA_METHOD <const> = 1
+local HEADER_TYPE <const> = "type"
+local HEADER_MESSAGE_ID <const> = "message_id"
+local HEADER_SUM <const> = "sum"
+local HEADER_SEQ <const> = "seq"
+local HEADER_BIZ_RT <const> = "biz_rt"
+local MESSAGE_EVENT <const> = "event"
+local MESSAGE_CARD <const> = "card"
+local MESSAGE_PING <const> = "ping"
+local MESSAGE_PONG <const> = "pong"
 
-local FRAGMENT_EXPIRY_MS = 5000
-local RECONNECT_ENDPOINT_TIMEOUT_MS = 30000
-local STARTUP_RETRY_MS = 250
+local FRAGMENT_EXPIRY_MS <const> = 5000
+local RECONNECT_ENDPOINT_TIMEOUT_MS <const> = 30000
+local STARTUP_RETRY_MS <const> = 250
+local STATUS_OK_PAYLOAD <const> = bcn.json.encode({ code = 200 })
+local STATUS_ERR_PAYLOAD <const> = bcn.json.encode({ code = 500 })
+local PING_HEADERS = { { key = HEADER_TYPE, value = MESSAGE_PING } }
+local PONG_HEADERS = { { key = HEADER_TYPE, value = MESSAGE_PONG } }
+-- Scratch header appended only across synchronous frame.encode and removed before yielding.
+local BIZ_RT_HEADER = { key = HEADER_BIZ_RT, value = "" }
 local CARD_EVENT_TYPES = {
 	["card.action.trigger"] = true,
 	["p2.card.action.trigger"] = true,
@@ -54,10 +60,6 @@ end
 local function event_type(payload)
 	local header = payload.header
 	return values.map(header) and header.event_type or nil
-end
-
-local function status_payload(code)
-	return bcn.json.encode({ code = code })
 end
 
 local function is_authentication_error(err)
@@ -95,11 +97,9 @@ function transport.new(client, identity, on_event, on_card, publish)
 		stopping = false,
 		connected_once = false,
 		startup_error = nil,
-		connect_waiter = nil,
-		sleep_waiter = nil,
-		sleep_timer = nil,
-		hb_waiter = nil,
-		hb_timer = nil,
+		connect_co = nil,
+		sleep_co = nil,
+		hb_co = nil,
 		fragments = {},
 	}, Transport)
 end
@@ -112,28 +112,18 @@ function Transport:config()
 end
 
 function Transport:cancel_sleep()
-	local timer = self.sleep_timer
-	local waiter = self.sleep_waiter
-	self.sleep_timer = nil
-	self.sleep_waiter = nil
-	if timer ~= nil then
-		timer.cancel()
-	end
-	if waiter ~= nil then
-		bcn.wakeup(waiter)
+	local co = self.sleep_co
+	if co ~= nil then
+		self.sleep_co = nil
+		bcn.wakeup(co)
 	end
 end
 
 function Transport:cancel_heartbeat()
-	local timer = self.hb_timer
-	local waiter = self.hb_waiter
-	self.hb_timer = nil
-	self.hb_waiter = nil
-	if timer ~= nil then
-		timer.cancel()
-	end
-	if waiter ~= nil then
-		bcn.wakeup(waiter)
+	local co = self.hb_co
+	if co ~= nil then
+		self.hb_co = nil
+		bcn.wakeup(co)
 	end
 end
 
@@ -141,30 +131,20 @@ function Transport:sleep_cancelable(ms)
 	if ms <= 0 or self.stopping then
 		return
 	end
-	local waiter = {}
-	self.sleep_waiter = waiter
-	local timer = bcn.timeout(ms, function()
-		if self.sleep_waiter == waiter then
-			self.sleep_waiter = nil
-			self.sleep_timer = nil
-			bcn.wakeup(waiter)
-		end
-	end)
-	self.sleep_timer = timer
-	bcn.wait(waiter)
-	timer.cancel()
-	if self.sleep_waiter == waiter then
-		self.sleep_waiter = nil
-		self.sleep_timer = nil
+	local co = coroutine.running()
+	self.sleep_co = co
+	bcn.sleep(math.min(ms, bcn.timer_max_delay_ms), co)
+	if self.sleep_co == co then
+		self.sleep_co = nil
 	end
 end
 
 function Transport:signal_connected()
 	self.connected_once = true
-	local waiter = self.connect_waiter
-	if waiter ~= nil then
-		self.connect_waiter = nil
-		bcn.wakeup(waiter)
+	local co = self.connect_co
+	if co ~= nil then
+		self.connect_co = nil
+		bcn.wakeup(co)
 	end
 end
 
@@ -173,8 +153,8 @@ function Transport:start(timeout_ms)
 	self.stopping = false
 	self.connected_once = false
 	self.startup_error = nil
-	local waiter = {}
-	self.connect_waiter = waiter
+	local co = coroutine.running()
+	self.connect_co = co
 	bcn.fork(function()
 		local ok, err = pcall(self.run, self, deadline_ms)
 		if not ok and not self.stopping then
@@ -188,24 +168,17 @@ function Transport:start(timeout_ms)
 	end)
 	if not self.connected_once then
 		local remaining = deadline_ms - bcn.monotonic_ms()
-		local timer
-		if remaining > 0 then
-			timer = bcn.timeout(remaining, function()
-				if self.connect_waiter == waiter then
-					self.connect_waiter = nil
-					self.startup_error = api.transport_error("websocket", "TimeoutError")
-					bcn.wakeup(waiter)
-				end
-			end)
-		else
-			self.connect_waiter = nil
+		if remaining <= 0 then
+			self.connect_co = nil
 			self.startup_error = api.transport_error("websocket", "TimeoutError")
-		end
-		if self.connect_waiter == waiter then
-			bcn.wait(waiter)
-		end
-		if timer ~= nil then
-			timer.cancel()
+		else
+			local res = bcn.sleep(math.min(remaining, bcn.timer_max_delay_ms), co)
+			if self.connect_co == co then
+				self.connect_co = nil
+			end
+			if res ~= "BREAK" and not self.connected_once and not self.stopping and self.startup_error == nil then
+				self.startup_error = api.transport_error("websocket", "TimeoutError")
+			end
 		end
 	end
 	if self.startup_error ~= nil then
@@ -224,11 +197,13 @@ function Transport:stop()
 	if ws ~= nil then
 		pcall(ws.close, ws)
 	end
-	self.fragments = {}
-	if self.connect_waiter ~= nil then
-		local waiter = self.connect_waiter
-		self.connect_waiter = nil
-		bcn.wakeup(waiter)
+	if next(self.fragments) ~= nil then
+		self.fragments = {}
+	end
+	local co = self.connect_co
+	if co ~= nil then
+		self.connect_co = nil
+		bcn.wakeup(co)
 	end
 end
 
@@ -282,6 +257,20 @@ function Transport:run(startup_deadline_ms)
 	end
 end
 
+function Transport:read_loop(ws)
+	self.publish("channel.connection.connected", { identity = self.identity })
+	self:signal_connected()
+	while not self.stopping do
+		local data, is_binary = ws:receive()
+		if data == nil or self.stopping then
+			return
+		end
+		if is_binary then
+			self:handle_binary(ws, data)
+		end
+	end
+end
+
 function Transport:serve(endpoint, connect_timeout_ms)
 	local ok, ws = pcall(websocket.connect, endpoint.url, { timeout_ms = math.ceil(connect_timeout_ms) })
 	if not ok then
@@ -290,32 +279,16 @@ function Transport:serve(endpoint, connect_timeout_ms)
 	end
 	self.ws = ws
 	self.reconnect_attempts = 0
-	local alive = true
 	bcn.fork(function()
-		self:heartbeat(ws, endpoint, function()
-			return alive and not self.stopping and self.ws == ws
-		end)
+		self:heartbeat(ws, endpoint)
 	end)
-	local ran, err = pcall(function()
-		self.publish("channel.connection.connected", { identity = self.identity })
-		self:signal_connected()
-		while not self.stopping do
-			local data, is_binary = ws:receive()
-			if data == nil then
-				return
-			end
-			if self.stopping then
-				return
-			end
-			if is_binary then
-				self:handle_binary(ws, data)
-			end
-		end
-	end)
-	alive = false
-	self:cancel_heartbeat()
+	local ran, err = pcall(self.read_loop, self, ws)
 	if self.ws == ws then
 		self.ws = nil
+	end
+	self:cancel_heartbeat()
+	if next(self.fragments) ~= nil then
+		self.fragments = {}
 	end
 	pcall(ws.close, ws)
 	if not ran then
@@ -323,38 +296,29 @@ function Transport:serve(endpoint, connect_timeout_ms)
 	end
 end
 
-function Transport:heartbeat(ws, endpoint, is_alive)
-	while is_alive() do
+function Transport:heartbeat(ws, endpoint)
+	local ping_raw = frame.encode({
+		SeqID = 0,
+		LogID = 0,
+		service = endpoint.service_id,
+		method = CONTROL_METHOD,
+		headers = PING_HEADERS,
+	})
+	local co = coroutine.running()
+	while not self.stopping and self.ws == ws do
 		local wait_ms = delay_ms(self:config().ping_interval)
 		if wait_ms <= 0 then
 			wait_ms = 120000
 		end
-		local waiter = {}
-		self.hb_waiter = waiter
-		local timer = bcn.timeout(wait_ms, function()
-			if self.hb_waiter == waiter then
-				self.hb_waiter = nil
-				self.hb_timer = nil
-				bcn.wakeup(waiter)
-			end
-		end)
-		self.hb_timer = timer
-		bcn.wait(waiter)
-		timer.cancel()
-		if self.hb_waiter == waiter then
-			self.hb_waiter = nil
-			self.hb_timer = nil
+		self.hb_co = co
+		bcn.sleep(math.min(wait_ms, bcn.timer_max_delay_ms), co)
+		if self.hb_co == co then
+			self.hb_co = nil
 		end
-		if not is_alive() then
+		if self.stopping or self.ws ~= ws then
 			return
 		end
-		local sent = pcall(self.send_frame, self, ws, {
-			SeqID = 0,
-			LogID = 0,
-			service = endpoint.service_id,
-			method = CONTROL_METHOD,
-			headers = { { key = HEADER_TYPE, value = MESSAGE_PING } },
-		})
+		local sent = pcall(ws.send, ws, ping_raw, true)
 		if not sent then
 			return
 		end
@@ -370,15 +334,10 @@ function Transport:handle_binary(ws, raw)
 	local kind = required_header(f.headers, HEADER_TYPE)
 	if f.method == CONTROL_METHOD then
 		if kind == MESSAGE_PING then
-			self:send_frame(ws, {
-				SeqID = f.SeqID,
-				LogID = f.LogID,
-				service = f.service,
-				method = CONTROL_METHOD,
-				headers = { { key = HEADER_TYPE, value = MESSAGE_PONG } },
-				payload = f.payload,
-				LogIDNew = f.LogIDNew,
-			})
+			f.headers = PONG_HEADERS
+			f.payload_encoding = nil
+			f.payload_type = nil
+			self:send_frame(ws, f)
 		elseif kind == MESSAGE_PONG and f.payload ~= nil and f.payload ~= "" then
 			self:update_config(f.payload)
 		end
@@ -390,14 +349,14 @@ function Transport:handle_binary(ws, raw)
 	if kind ~= MESSAGE_EVENT and kind ~= MESSAGE_CARD then
 		errors.raise("FrameDecodeError", "data frame type is unsupported")
 	end
-	local started_ms = bcn.now()
+	local started_ms = bcn.monotonic_ms()
 	local payload = self:assemble(f)
 	if payload == nil then
 		return
 	end
 	local ok, decoded = pcall(bcn.json.decode, payload)
 	if not ok or not values.map(decoded) then
-		self:ack(ws, f, started_ms, status_payload(500))
+		self:ack(ws, f, started_ms, STATUS_ERR_PAYLOAD)
 		return
 	end
 	if kind == MESSAGE_CARD or CARD_EVENT_TYPES[event_type(decoded)] then
@@ -409,7 +368,7 @@ function Transport:handle_binary(ws, raw)
 		end)
 		return
 	end
-	self:ack(ws, f, started_ms, status_payload(200))
+	self:ack(ws, f, started_ms, STATUS_OK_PAYLOAD)
 	self.on_event(decoded)
 end
 
@@ -434,7 +393,7 @@ function Transport:assemble(f)
 	if total == 1 then
 		return payload
 	end
-	local now_ms = bcn.now()
+	local now_ms = bcn.monotonic_ms()
 	for key, entry in pairs(self.fragments) do
 		if now_ms - entry.updated_ms > FRAGMENT_EXPIRY_MS then
 			self.fragments[key] = nil
@@ -449,42 +408,32 @@ function Transport:assemble(f)
 	if entry.total ~= total then
 		errors.raise("FrameDecodeError", "fragment count changed for a message")
 	end
-	if entry.parts[sequence] == nil then
+	local slot = sequence + 1
+	if entry.parts[slot] == nil then
 		entry.count = entry.count + 1
 	end
-	entry.parts[sequence] = payload
+	entry.parts[slot] = payload
 	entry.updated_ms = now_ms
 	if entry.count ~= total then
 		return nil
 	end
 	self.fragments[msg_id] = nil
-	local ordered = {}
-	for i = 0, total - 1 do
-		ordered[i + 1] = entry.parts[i]
-	end
-	return table.concat(ordered)
+	return table.concat(entry.parts, "", 1, total)
 end
 
 function Transport:ack(ws, f, started_ms, payload)
-	local headers = {}
-	for i, h in ipairs(f.headers) do
-		headers[i] = { key = h.key, value = h.value }
+	local headers = f.headers
+	local idx = #headers + 1
+	BIZ_RT_HEADER.value = tostring(math.max(0, bcn.monotonic_ms() - started_ms))
+	headers[idx] = BIZ_RT_HEADER
+	f.payload = payload
+	local ok, raw = pcall(frame.encode, f)
+	headers[idx] = nil
+	BIZ_RT_HEADER.value = ""
+	if not ok then
+		error(raw, 0)
 	end
-	headers[#headers + 1] = {
-		key = HEADER_BIZ_RT,
-		value = tostring(math.max(0, bcn.now() - started_ms)),
-	}
-	self:send_frame(ws, {
-		SeqID = f.SeqID,
-		LogID = f.LogID,
-		service = f.service,
-		method = f.method,
-		headers = headers,
-		payload_encoding = f.payload_encoding,
-		payload_type = f.payload_type,
-		payload = payload,
-		LogIDNew = f.LogIDNew,
-	})
+	ws:send(raw, true)
 end
 
 function Transport:update_config(payload)

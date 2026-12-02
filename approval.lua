@@ -8,7 +8,7 @@ local values = require "values"
 
 local approval = {}
 
-local CARD_UPDATE_TIMEOUT_MS = 10000
+local CARD_UPDATE_TIMEOUT_MS <const> = 10000
 
 local KNOWN_ACTIONS = {
 	command_execution = true,
@@ -141,16 +141,12 @@ local function await_decision(pending, deadline_ms)
 	if remaining <= 0 then
 		return nil
 	end
-	local waiter = {}
-	pending.waiter = waiter
-	local timer = bcn.timeout(remaining, function()
-		if pending.waiter == waiter then
-			pending.waiter = nil
-			bcn.wakeup(waiter)
-		end
-	end)
-	bcn.wait(waiter)
-	timer.cancel()
+	local co = coroutine.running()
+	pending.waiter = co
+	bcn.sleep(math.min(remaining, bcn.timer_max_delay_ms), co)
+	if pending.waiter == co then
+		pending.waiter = nil
+	end
 	return pending.result
 end
 
@@ -189,16 +185,29 @@ function Approvals:join(ms)
 	if tasks.n == 0 or ms <= 0 then
 		return
 	end
-	local waiter = {}
-	tasks.waiter = waiter
-	local timer = bcn.timeout(ms, function()
-		if tasks.waiter == waiter then
-			tasks.waiter = nil
-			bcn.wakeup(waiter)
-		end
-	end)
-	bcn.wait(waiter)
-	timer.cancel()
+	local co = coroutine.running()
+	tasks.waiter = co
+	bcn.sleep(math.min(math.ceil(ms), bcn.timer_max_delay_ms), co)
+	if tasks.waiter == co then
+		tasks.waiter = nil
+	end
+end
+
+local function request_inner(self, req, anchor, token, thread, pending, deadline_ms)
+	local card_json = bcn.json.encode(build_card(req, token, nil))
+	local send_timeout = math.max(1, deadline_ms - bcn.monotonic_ms())
+	local sent
+	if anchor ~= nil then
+		sent = self.api:reply_message(anchor, "interactive", card_json, thread.thread_id ~= "0", token, send_timeout)
+	else
+		local receive_id_type = values.starts(pending.chat_id, "ou_") and "open_id" or "chat_id"
+		sent = self.api:send_message(pending.chat_id, receive_id_type, "interactive", card_json, token, send_timeout)
+	end
+	if sent.chat_id ~= nil then
+		pending.chat_id = sent.chat_id
+	end
+	pending.message_id = sent.message_id
+	return await_decision(pending, deadline_ms)
 end
 
 function Approvals:request(req, anchor, timeout_ms)
@@ -229,22 +238,7 @@ function Approvals:request(req, anchor, timeout_ms)
 	}
 	self.pending[token] = pending
 
-	local ok, result = pcall(function()
-		local card_json = bcn.json.encode(build_card(req, token, nil))
-		local send_timeout = math.max(1, deadline_ms - bcn.monotonic_ms())
-		local sent
-		if anchor ~= nil then
-			sent = self.api:reply_message(anchor, "interactive", card_json, thread.thread_id ~= "0", token, send_timeout)
-		else
-			local receive_id_type = values.starts(pending.chat_id, "ou_") and "open_id" or "chat_id"
-			sent = self.api:send_message(pending.chat_id, receive_id_type, "interactive", card_json, token, send_timeout)
-		end
-		if sent.chat_id ~= nil then
-			pending.chat_id = sent.chat_id
-		end
-		pending.message_id = sent.message_id
-		return await_decision(pending, deadline_ms)
-	end)
+	local ok, result = pcall(request_inner, self, req, anchor, token, thread, pending, deadline_ms)
 	if self.pending[token] == pending then
 		self.pending[token] = nil
 	end

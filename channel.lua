@@ -14,17 +14,20 @@ local values = require "values"
 
 local channel = {}
 
-local MESSAGE_EVENT = "im.message.receive_v1"
-local GROUP_MESSAGE_ID = "group"
-local CALL_TIMEOUT_MS = 10000
-local NAME_EXPIRY_MS = 24 * 60 * 60 * 1000
-local FAILED_NAME_EXPIRY_MS = 5 * 60 * 1000
-local READ_MARKER = "Get"
+local MESSAGE_EVENT <const> = "im.message.receive_v1"
+local GROUP_MESSAGE_ID <const> = "group"
+local GROUP_MESSAGE_PREFIX <const> = GROUP_MESSAGE_ID .. ":"
+local CALL_TIMEOUT_MS <const> = 10000
+local NAME_EXPIRY_MS <const> = 24 * 60 * 60 * 1000
+local FAILED_NAME_EXPIRY_MS <const> = 5 * 60 * 1000
+local READ_MARKER <const> = "Get"
 
 local CHAT_TYPES = { p2p = true, group = true, topic = true }
 local AGENT_SENDER_TYPES = { app = true, bot = true, system = true }
 local TERMINAL_TURN_TYPES = { completed = true, failed = true, cancelled = true }
 local INVALID_ATTACHMENT = { OSError = true, TypeError = true, ValueError = true }
+local USER_NAME_FIELDS = { "name", "en_name", "nickname" }
+local UNKNOWN_SENDER = { name = "unknown", kind = "unknown" }
 
 local function copy(t)
 	local out = {}
@@ -54,13 +57,13 @@ local function sent_message_id(provider_message_id)
 	if not values.str(provider_message_id) or provider_message_id == "" then
 		return nil
 	end
-	if values.starts(provider_message_id, GROUP_MESSAGE_ID .. ":") then
+	if values.starts(provider_message_id, GROUP_MESSAGE_PREFIX) then
 		return nil
 	end
 	return provider_message_id
 end
 
-local function read_event(header, event, bot_identity)
+local function read_event(event, bot_identity)
 	local message = event.message
 	local sender = event.sender
 	if not values.map(message) or not values.map(sender) then
@@ -88,56 +91,48 @@ local function read_event(header, event, bot_identity)
 	if open_id == bot_identity.open_id then
 		return "current_bot_message"
 	end
-	return {
-		header = header,
-		message = message,
-		sender = sender,
-		provider_message_id = provider_message_id,
-		chat_id = chat_id,
-		chat_type = chat_type,
-		sender_open_id = open_id,
-		sender_type = content.provider_text(sender.sender_type) or "unknown",
-	}
+	return nil, message, sender, provider_message_id, chat_id, chat_type, open_id,
+		content.provider_text(sender.sender_type) or "unknown"
 end
 
 -- parent_message adapts Lark's GET /im/v1/messages/{id} REST shape to the event message shape.
+-- Mutates the freshly decoded REST payload in place.
 local function parent_message(raw)
-	local parent = copy(raw)
-	if content.provider_text(parent.message_type) == nil then
-		local mtype = content.provider_text(parent.msg_type)
+	if content.provider_text(raw.message_type) == nil then
+		local mtype = content.provider_text(raw.msg_type)
 		if mtype ~= nil then
-			parent.message_type = mtype
+			raw.message_type = mtype
 		end
 	end
-	if values.null(parent.content) then
-		local body = parent.body
+	if values.null(raw.content) then
+		local body = raw.body
 		if values.map(body) and body.content ~= nil then
-			parent.content = body.content
+			raw.content = body.content
 		end
 	end
-	local sender = parent.sender
+	local sender = raw.sender
 	if values.map(sender) and not values.map(sender.sender_id) then
 		local sid = content.provider_text(sender.id)
 		local id_type = content.provider_text(sender.id_type) or "open_id"
 		if sid ~= nil and id_type == "open_id" then
-			local adapted = copy(sender)
-			adapted.sender_id = { open_id = sid }
-			parent.sender = adapted
+			sender.sender_id = { open_id = sid }
 		end
 	end
-	return parent
+	return raw
 end
 
 local Channel = {}
 Channel.__index = Channel
 
 function channel.new(input, app_id, app_secret, base_url)
+	local agent = bcn.instance.agent
 	return setmetatable({
 		input = input,
 		app_id = app_id,
 		app_secret = app_secret,
 		base_url = base_url,
-		agent_addr = ".agent." .. bcn.instance.agent,
+		agent_addr = ".agent." .. agent,
+		audit_ctx = { agent_id = agent, channel = "lark" },
 		running = false,
 		stopping = false,
 		api = nil,
@@ -157,10 +152,7 @@ function channel.new(input, app_id, app_secret, base_url)
 end
 
 function Channel:publish(event_name, payload, err)
-	bcn.audit.publish(event_name, {
-		agent_id = bcn.instance.agent,
-		channel = "lark",
-	}, payload, nil, err)
+	bcn.audit.publish(event_name, self.audit_ctx, payload, nil, err)
 end
 
 function Channel:deliver(message)
@@ -218,18 +210,25 @@ function Channel:enqueue_event(payload)
 end
 
 function Channel:run_mapper()
+	local co = coroutine.running()
 	while not self.stopping do
 		local q = self.events
 		if q.head > q.tail then
 			q.head, q.tail = 1, 0
-			local waiter = {}
-			self.event_waiter = waiter
-			bcn.wait(waiter)
+			self.event_waiter = co
+			bcn.wait(co)
+			if self.event_waiter == co then
+				self.event_waiter = nil
+			end
 		else
 			local head = q.head
 			local payload = q[head]
 			q[head] = nil
-			q.head = head + 1
+			if head == q.tail then
+				q.head, q.tail = 1, 0
+			else
+				q.head = head + 1
+			end
 			local ok, err = pcall(self.map_event, self, payload)
 			if not ok and not self.stopping then
 				local kind = errors.class(err)
@@ -325,14 +324,20 @@ function Channel:close()
 end
 
 function Channel:mark_read(item, target)
-	local key = tostring(item.session_id) .. "\0" .. tostring(item.turn_id) .. "\0" .. tostring(target.thread_id)
 	local ptype = type(item.payload) == "table" and item.payload.type or nil
 	if TERMINAL_TURN_TYPES[ptype] then
-		self.reading[key] = nil
+		if next(self.reading) ~= nil then
+			local key = tostring(item.session_id) .. "\0" .. tostring(item.turn_id) .. "\0" .. tostring(target.thread_id)
+			self.reading[key] = nil
+		end
 		return
 	end
 	local message_id = sent_message_id(target.reply_to_message_id)
-	if self.reading[key] or message_id == nil then
+	if message_id == nil then
+		return
+	end
+	local key = tostring(item.session_id) .. "\0" .. tostring(item.turn_id) .. "\0" .. tostring(target.thread_id)
+	if self.reading[key] then
 		return
 	end
 	self.reading[key] = true
@@ -406,53 +411,91 @@ function Channel:prepare_send(request)
 			{ phase = "prepare", code = "empty_message" })
 	end
 
-	local delivery = { anchor = anchor, in_thread = thread.thread_id ~= "0", keys = {} }
-	local operations = {}
-	for _, batch in ipairs(batches) do
+	local batch_n = #batches
+	local prep_n = #prepared
+	local total_ops = batch_n + prep_n * 2
+	local delivery = {
+		anchor = anchor,
+		in_thread = thread.thread_id ~= "0",
+		keys = prep_n > 0 and table.create(prep_n, 0) or nil,
+	}
+	local ops = table.create(total_ops, 0)
+	local descriptors = table.create(total_ops, 0)
+	local pos = 0
+	for i = 1, batch_n do
+		local batch = batches[i]
 		local msg = copy(request)
 		msg.body = batch
-		msg.attachments = {}
-		local post_content = outbound.markdown_post_content(batch)
-		operations[#operations + 1] = {
-			send = function(attempt)
-				return self:send_message_part(delivery, thread, "post", post_content, attempt)
-			end,
+		msg.attachments = values.EMPTY
+		pos = pos + 1
+		ops[pos] = {
+			kind = "post",
+			content = outbound.markdown_post_content(batch),
+		}
+		descriptors[pos] = {
+			kind = "message",
 			message = msg,
 			idempotent = true,
 		}
 	end
-	for index, att in ipairs(prepared) do
-		operations[#operations + 1] = {
-			send = function(attempt)
-				return self:upload_part(delivery, index, att, attempt)
-			end,
+	for index = 1, prep_n do
+		local att = prepared[index]
+		pos = pos + 1
+		ops[pos] = {
+			kind = "upload",
+			index = index,
+			att = att,
+		}
+		descriptors[pos] = {
+			kind = "upload",
 			message = nil,
+			idempotent = false,
 		}
 		local msg = copy(request)
 		msg.body = ""
 		msg.attachments = { request.attachments[index] }
-		operations[#operations + 1] = {
-			send = function(attempt)
-				return self:send_attachment_part(delivery, thread, index, att, attempt)
-			end,
+		pos = pos + 1
+		ops[pos] = {
+			kind = "attachment",
+			index = index,
+			att = att,
+		}
+		descriptors[pos] = {
+			kind = "message",
 			message = msg,
 			idempotent = true,
 		}
 	end
-	return operations, prepared
+	return descriptors, {
+		delivery = delivery,
+		thread = thread,
+		ops = ops,
+		prepared = prepared,
+	}
+end
+
+function Channel:send_prepared_part(entry, index, attempt)
+	local op = entry.ops[index]
+	if op.kind == "post" then
+		return self:send_message_part(entry.delivery, entry.thread, "post", op.content, attempt)
+	end
+	if op.kind == "upload" then
+		return self:upload_part(entry.delivery, op.index, op.att, attempt)
+	end
+	return self:send_attachment_part(entry.delivery, entry.thread, op.index, op.att, attempt)
 end
 
 function Channel:send_message_part(delivery, thread, message_type, body_content, attempt)
 	local client = self:require_api("send")
-	local ok, sent = pcall(function()
-		if delivery.anchor ~= nil then
-			return client:reply_message(delivery.anchor, message_type, body_content, delivery.in_thread,
-				attempt.id, attempt.timeout_ms)
-		end
+	local ok, sent
+	if delivery.anchor ~= nil then
+		ok, sent = pcall(client.reply_message, client, delivery.anchor, message_type, body_content,
+			delivery.in_thread, attempt.id, attempt.timeout_ms)
+	else
 		local receive_id_type = values.starts(thread.chat_id, "ou_") and "open_id" or "chat_id"
-		return client:send_message(thread.chat_id, receive_id_type, message_type, body_content,
-			attempt.id, attempt.timeout_ms)
-	end)
+		ok, sent = pcall(client.send_message, client, thread.chat_id, receive_id_type, message_type,
+			body_content, attempt.id, attempt.timeout_ms)
+	end
 	if not ok then
 		error(outbound.channel_error(sent, "send"), 0)
 	end
@@ -467,14 +510,14 @@ end
 
 function Channel:upload_part(delivery, index, att, attempt)
 	local client = self:require_api("upload")
-	local ok, key = pcall(function()
-		if att.message_type == "image" then
-			return client:upload_image(att.descriptor.path, att.stamp, att.descriptor.name,
-				att.media_type, attempt.timeout_ms)
-		end
-		return client:upload_file(att.descriptor.path, att.stamp, att.file_type,
+	local ok, key
+	if att.message_type == "image" then
+		ok, key = pcall(client.upload_image, client, att.descriptor.path, att.stamp, att.descriptor.name,
+			att.media_type, attempt.timeout_ms)
+	else
+		ok, key = pcall(client.upload_file, client, att.descriptor.path, att.stamp, att.file_type,
 			att.descriptor.name, att.media_type, attempt.timeout_ms)
-	end)
+	end
 	if not ok then
 		if INVALID_ATTACHMENT[errors.class(key)] then
 			errors.raise_channel("ChannelRejectedError", errors.message(key),
@@ -507,38 +550,39 @@ function Channel:map_event(payload)
 	if bot_identity == nil then
 		return
 	end
-	local fields = read_event(header, event, bot_identity)
-	if type(fields) == "string" then
-		self:filter(fields, event.message)
+	local reject_reason, message, sender, provider_message_id, chat_id, chat_type, sender_open, sender_type =
+		read_event(event, bot_identity)
+	if reject_reason ~= nil then
+		self:filter(reject_reason, event.message)
 		return
 	end
-	local thread_id, readable = optional_reference(fields.message.thread_id)
+	local thread_id, readable = optional_reference(message.thread_id)
 	if not readable then
-		self:filter("invalid_thread_id", fields.message)
+		self:filter("invalid_thread_id", message)
 		return
 	end
-	local parent_id, parent_ok = optional_reference(fields.message.parent_id)
-	if not parent_ok or parent_id == fields.provider_message_id then
-		self:filter("invalid_parent_id", fields.message)
+	local parent_id, parent_ok = optional_reference(message.parent_id)
+	if not parent_ok or parent_id == provider_message_id then
+		self:filter("invalid_parent_id", message)
 		return
 	end
-	local root_id, root_ok = optional_reference(fields.message.root_id)
+	local root_id, root_ok = optional_reference(message.root_id)
 	if not root_ok then
-		self:filter("invalid_root_id", fields.message)
+		self:filter("invalid_root_id", message)
 		return
 	end
 
-	local target_kind = fields.chat_type == "p2p" and "dm" or "group"
+	local target_kind = chat_type == "p2p" and "dm" or "group"
 	local thread = identity.thread(
 		bot_identity.open_id,
-		target_kind == "dm" and fields.sender_open_id or fields.chat_id,
+		target_kind == "dm" and sender_open or chat_id,
 		thread_id or "0"
 	)
 	local presentation = nil
 	local metadata = {
 		lark_event_type = MESSAGE_EVENT,
-		lark_chat_type = fields.chat_type,
-		lark_sender_type = fields.sender_type,
+		lark_chat_type = chat_type,
+		lark_sender_type = sender_type,
 		lark_threaded = thread.thread_id ~= "0",
 		threaded = thread.thread_id ~= "0",
 	}
@@ -550,10 +594,10 @@ function Channel:map_event(payload)
 		metadata.lark_root_id = root_id
 	end
 	if thread.thread_id ~= "0" then
-		self.topic_roots[thread:provider_thread_id()] = root_id or fields.provider_message_id
+		self.topic_roots[thread:provider_thread_id()] = root_id or provider_message_id
 	end
 	if target_kind == "group" then
-		local name = self:group_name(fields.chat_id)
+		local name = self:group_name(chat_id)
 		if name ~= nil then
 			presentation = { display_name = name }
 		end
@@ -561,7 +605,7 @@ function Channel:map_event(payload)
 			local main = thread:main()
 			local review = self:group_review(main)
 			if review == nil then
-				self:group_message(main, name or fields.chat_id, fields.sender)
+				self:group_message(main, name or chat_id, sender)
 			elseif review == "approved" then
 				metadata.review = "approved"
 			end
@@ -571,8 +615,8 @@ function Channel:map_event(payload)
 	local received_at_ms = bcn.now()
 	if parent_id ~= nil then
 		metadata.provider_reply_to_message_id = parent_id
-		local quoted = self:quoted_message(parent_id, metadata.review == "approved", fields.chat_id,
-			fields.chat_type, thread, target_kind, presentation, received_at_ms)
+		local quoted = self:quoted_message(parent_id, metadata.review == "approved", chat_id,
+			chat_type, thread, target_kind, presentation, received_at_ms)
 		if quoted == nil then
 			metadata.reply_fetch_failed = true
 		else
@@ -581,7 +625,7 @@ function Channel:map_event(payload)
 	end
 
 	self:deliver(self:build_inbound_message(
-		fields.message, thread, target_kind, presentation, fields.sender,
+		message, thread, target_kind, presentation, sender,
 		parent_id, target_kind == "group", true, received_at_ms, metadata
 	))
 end
@@ -592,7 +636,7 @@ function Channel:group_message(main, name, sender)
 	end
 	self.group_messages[main.chat_id] = true
 	local sender_identity = self:sender(sender)
-	local provider_mid = GROUP_MESSAGE_ID .. ":" .. main.chat_id
+	local provider_mid = GROUP_MESSAGE_PREFIX .. main.chat_id
 	self:deliver {
 		id = main:message_id(provider_mid),
 		provider_message_id = provider_mid,
@@ -607,7 +651,7 @@ function Channel:group_message(main, name, sender)
 		received_at_ms = bcn.now(),
 		mentions_agent = true,
 		notifies_runtime = true,
-		attachments = {},
+		attachments = values.EMPTY,
 		metadata = {
 			lark_event_type = "group",
 			sender_kind = sender_identity.kind,
@@ -716,7 +760,7 @@ end
 function Channel:sender(sender)
 	local open_id = sender_open_id(sender)
 	if open_id == nil or not values.map(sender) then
-		return { name = "unknown", kind = "unknown" }
+		return UNKNOWN_SENDER
 	end
 	local stype = content.provider_text(sender.sender_type)
 	if AGENT_SENDER_TYPES[stype] then
@@ -726,11 +770,11 @@ function Channel:sender(sender)
 		return { id = open_id, kind = "unknown" }
 	end
 	local cached = self.sender_names[open_id]
-	local now = bcn.now()
+	local now = bcn.monotonic_ms()
 	if cached == nil or cached.expires_at <= now then
 		local name = self:lookup_sender(open_id)
 		cached = {
-			expires_at = now + (name ~= nil and NAME_EXPIRY_MS or FAILED_NAME_EXPIRY_MS),
+			expires_at = bcn.monotonic_ms() + (name ~= nil and NAME_EXPIRY_MS or FAILED_NAME_EXPIRY_MS),
 			name = name,
 		}
 		self.sender_names[open_id] = cached
@@ -753,8 +797,8 @@ function Channel:lookup_sender(open_id)
 	if not values.map(user) then
 		return nil
 	end
-	for _, field in ipairs({ "name", "en_name", "nickname" }) do
-		local name = content.provider_text(user[field])
+	for i = 1, #USER_NAME_FIELDS do
+		local name = content.provider_text(user[USER_NAME_FIELDS[i]])
 		if name ~= nil then
 			return name
 		end
@@ -764,7 +808,7 @@ end
 
 function Channel:group_name(chat_id)
 	local cached = self.group_names[chat_id]
-	local now = bcn.now()
+	local now = bcn.monotonic_ms()
 	if cached == nil or cached.expires_at <= now then
 		local client = self.api
 		local name = nil
@@ -778,7 +822,7 @@ function Channel:group_name(chat_id)
 			end
 		end
 		cached = {
-			expires_at = now + (name ~= nil and NAME_EXPIRY_MS or FAILED_NAME_EXPIRY_MS),
+			expires_at = bcn.monotonic_ms() + (name ~= nil and NAME_EXPIRY_MS or FAILED_NAME_EXPIRY_MS),
 			name = name,
 		}
 		self.group_names[chat_id] = cached

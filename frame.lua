@@ -5,7 +5,7 @@ local values = require "values"
 
 local frame = {}
 
-local PBBP2_SCHEMA = [[
+local PBBP2_SCHEMA <const> = [[
 syntax = "proto2";
 package pbbp2;
 

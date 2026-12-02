@@ -6,9 +6,9 @@ local values = require "values"
 
 local attachments = {}
 
-local MAX_FILENAME_BYTES = 256
-local MAX_IMAGE_BYTES = 10 * 1024 * 1024
-local MAX_FILE_BYTES = 30 * 1024 * 1024
+local MAX_FILENAME_BYTES <const> = 256
+local MAX_IMAGE_BYTES <const> = 10 * 1024 * 1024
+local MAX_FILE_BYTES <const> = 30 * 1024 * 1024
 
 local DOWNLOAD_TYPES = { image = "image", file = "file", audio = "file", media = "file" }
 
@@ -36,8 +36,13 @@ end
 -- making any network call before the conversation is approved. Missing suffixes and
 -- MIME types are resolved from response headers when materialize downloads the resource.
 function attachments.inbound(provider_message_id, resources)
-	local out = {}
-	for i, res in ipairs(resources) do
+	local n = #resources
+	if n == 0 then
+		return values.EMPTY
+	end
+	local out = table.create(n, 0)
+	for i = 1, n do
+		local res = resources[i]
 		if res.file_key == nil then
 			out[i] = {
 				name = res.name,
@@ -76,26 +81,30 @@ function attachments.inbound(provider_message_id, resources)
 	return out
 end
 
+local function materialize_inner(api, ref, opts)
+	if not values.map(ref) or not values.str(ref.message_id) or not values.str(ref.file_key) or not values.str(ref.resource_type) then
+		errors.raise("ValueError", "Lark attachment reference is invalid")
+	end
+	return api:download_resource(
+		ref.message_id,
+		ref.file_key,
+		ref.resource_type,
+		opts.attachment_id,
+		ref.explicit_name or "",
+		ref.kind,
+		opts.media_type
+	)
+end
+
 function attachments.materialize(api, ref, opts)
-	local ok, result = pcall(function()
-		if not values.map(ref) or not values.str(ref.message_id) or not values.str(ref.file_key) or not values.str(ref.resource_type) then
-			errors.raise("ValueError", "Lark attachment reference is invalid")
-		end
-		return api:download_resource(ref.message_id, ref.file_key, ref.resource_type, {
-			attachment_id = opts.attachment_id,
-			name = ref.explicit_name or "",
-			kind = ref.kind,
-			media_type = opts.media_type,
-		})
-	end)
+	local ok, result = pcall(materialize_inner, api, ref, opts)
 	if not ok then
 		return nil, "lark_attachment_failed:" .. errors.class(result)
 	end
 	return result
 end
 
-function attachments.message_type(name)
-	local ext = path_ext_lower(name)
+local function message_type_for_ext(ext)
 	if IMAGE_SUFFIXES[ext] then
 		return "image"
 	end
@@ -108,8 +117,7 @@ function attachments.message_type(name)
 	return "file"
 end
 
-function attachments.file_type(name)
-	local ext = path_ext_lower(name)
+local function file_type_for_ext(ext)
 	if ext == ".opus" then
 		return "opus"
 	end
@@ -119,11 +127,20 @@ function attachments.file_type(name)
 	return DOCUMENT_FILE_TYPES[ext] or "stream"
 end
 
+function attachments.message_type(name)
+	return message_type_for_ext(path_ext_lower(name))
+end
+
+function attachments.file_type(name)
+	return file_type_for_ext(path_ext_lower(name))
+end
+
 function attachments.release_stamps(prepared)
 	if prepared == nil then
 		return
 	end
-	for _, item in ipairs(prepared) do
+	for i = 1, #prepared do
+		local item = prepared[i]
 		if item.stamp ~= nil then
 			local stamp = item.stamp
 			item.stamp = nil
@@ -132,62 +149,66 @@ function attachments.release_stamps(prepared)
 	end
 end
 
-function attachments.prepare_outbound(list)
-	local prepared = {}
-	local ok, err = pcall(function()
-		for _, att in ipairs(list) do
-			if #att.name > MAX_FILENAME_BYTES then
-				errors.raise("ValueError", "Lark attachment filename exceeds 256 bytes: " .. att.name)
-			end
-			if att.name:find("[\r\n]") then
-				errors.raise("ValueError", "Lark attachment filename contains a line break: " .. att.name)
-			end
-			local mtype = attachments.message_type(att.name)
-			local max_size = mtype == "image" and MAX_IMAGE_BYTES or MAX_FILE_BYTES
-			local media_type = att.media_type
-			if not values.str(media_type) or media_type == "" then
-				local guessed = bcn.mime.type(att.name)
-				media_type = guessed ~= "" and guessed or "application/octet-stream"
-			end
-			if media_type:find("[\r\n]") then
-				errors.raise("ValueError", "Lark attachment media type contains a line break: " .. att.name)
-			end
-			local inspected_ok, file = pcall(files.inspect, { path = att.path, max_bytes = max_size })
-			if not inspected_ok then
-				errors.raise("OSError", errors.message(file))
-			end
-			if not file.inside then
-				errors.raise("ValueError", "Lark attachment path leaves the workspace: " .. att.name)
-			end
-			if file.symlink then
-				errors.raise("ValueError", "Lark attachment path must not contain symlinks: " .. att.name)
-			end
-			if not file.regular then
-				errors.raise("ValueError", "Lark attachment must be a regular file: " .. att.name)
-			end
-			if file.too_large then
-				errors.raise("ValueError", "Lark " .. mtype .. " attachment exceeds its size limit: " .. att.name)
-			end
-			local entry = {
-				descriptor = att,
-				media_type = media_type,
-				message_type = mtype,
-				file_type = attachments.file_type(att.name),
-				size_bytes = file.size_bytes,
-				stamp = file.stamp,
-			}
-			prepared[#prepared + 1] = entry
-			if file.size_bytes == 0 then
-				errors.raise("ValueError", "Lark attachment must not be empty: " .. att.name)
-			end
-			if att.size_bytes ~= nil and file.size_bytes ~= att.size_bytes then
-				errors.raise("ValueError", "Lark attachment size changed: " .. att.name)
-			end
-			if att.sha256 ~= nil and file.sha256 ~= att.sha256 then
-				errors.raise("ValueError", "Lark attachment digest mismatch: " .. att.name)
-			end
+local function prepare_outbound_inner(list, prepared)
+	for i = 1, #list do
+		local att = list[i]
+		if #att.name > MAX_FILENAME_BYTES then
+			errors.raise("ValueError", "Lark attachment filename exceeds 256 bytes: " .. att.name)
 		end
-	end)
+		if att.name:find("[\r\n]") then
+			errors.raise("ValueError", "Lark attachment filename contains a line break: " .. att.name)
+		end
+		local ext = path_ext_lower(att.name)
+		local mtype = message_type_for_ext(ext)
+		local max_size = mtype == "image" and MAX_IMAGE_BYTES or MAX_FILE_BYTES
+		local media_type = att.media_type
+		if not values.str(media_type) or media_type == "" then
+			local guessed = bcn.mime.type(att.name)
+			media_type = guessed ~= "" and guessed or "application/octet-stream"
+		end
+		if media_type:find("[\r\n]") then
+			errors.raise("ValueError", "Lark attachment media type contains a line break: " .. att.name)
+		end
+		local inspected_ok, file = pcall(files.inspect, { path = att.path, max_bytes = max_size })
+		if not inspected_ok then
+			errors.raise("OSError", errors.message(file))
+		end
+		if not file.inside then
+			errors.raise("ValueError", "Lark attachment path leaves the workspace: " .. att.name)
+		end
+		if file.symlink then
+			errors.raise("ValueError", "Lark attachment path must not contain symlinks: " .. att.name)
+		end
+		if not file.regular then
+			errors.raise("ValueError", "Lark attachment must be a regular file: " .. att.name)
+		end
+		if file.too_large then
+			errors.raise("ValueError", "Lark " .. mtype .. " attachment exceeds its size limit: " .. att.name)
+		end
+		local entry = {
+			descriptor = att,
+			media_type = media_type,
+			message_type = mtype,
+			file_type = file_type_for_ext(ext),
+			size_bytes = file.size_bytes,
+			stamp = file.stamp,
+		}
+		prepared[#prepared + 1] = entry
+		if file.size_bytes == 0 then
+			errors.raise("ValueError", "Lark attachment must not be empty: " .. att.name)
+		end
+		if att.size_bytes ~= nil and file.size_bytes ~= att.size_bytes then
+			errors.raise("ValueError", "Lark attachment size changed: " .. att.name)
+		end
+		if att.sha256 ~= nil and file.sha256 ~= att.sha256 then
+			errors.raise("ValueError", "Lark attachment digest mismatch: " .. att.name)
+		end
+	end
+end
+
+function attachments.prepare_outbound(list)
+	local prepared = table.create(#list, 0)
+	local ok, err = pcall(prepare_outbound_inner, list, prepared)
 	if not ok then
 		attachments.release_stamps(prepared)
 		error(err, 0)

@@ -18,13 +18,22 @@ local RATE_LIMIT_CODES = {
 	[99991400] = true,
 }
 
+local POST_MD_NODE = { tag = "md", text = "" }
+local POST_PAYLOAD = {
+	zh_cn = {
+		title = "",
+		content = { { POST_MD_NODE } },
+	},
+}
+
 function outbound.markdown_post_content(md)
-	return bcn.json.encode({
-		zh_cn = {
-			title = "",
-			content = { { { tag = "md", text = md } } },
-		},
-	})
+	POST_MD_NODE.text = md
+	local ok, encoded = pcall(bcn.json.encode, POST_PAYLOAD)
+	POST_MD_NODE.text = ""
+	if not ok then
+		error(encoded, 0)
+	end
+	return encoded
 end
 
 function outbound.channel_error(err, phase)
