@@ -121,7 +121,8 @@ end
 
 local function preferred_boundary_byte(text, min_byte, end_byte)
 	local last_byte = end_byte - 1
-	for _, sep in ipairs({ "\n\n", "\n" }) do
+	for i = 1, 2 do
+		local sep = i == 1 and "\n\n" or "\n"
 		local last_at
 		local from = min_byte
 		while true do
@@ -144,6 +145,27 @@ local function preferred_boundary_byte(text, min_byte, end_byte)
 	return nil
 end
 
+local function slice_cp_len(text, valid_utf8, a, b)
+	if b < a then
+		return 0
+	end
+	return valid_utf8 and utf8.len(text, a, b) or (b - a + 1)
+end
+
+local function advance_cp(text, valid_utf8, from, count)
+	if valid_utf8 then
+		return utf8.offset(text, count + 1, from) or (#text + 1)
+	end
+	return math.min(#text + 1, from + count)
+end
+
+local function prev_cp(text, valid_utf8, pos)
+	if valid_utf8 then
+		return utf8.offset(text, -1, pos)
+	end
+	return pos - 1
+end
+
 function markdown.split(text, limit)
 	if not values.int(limit) or limit <= 0 then
 		errors.raise("ValueError", "limit must be positive")
@@ -153,27 +175,6 @@ function markdown.split(text, limit)
 		return { text }
 	end
 	local valid_utf8 = utf8.len(text) ~= nil
-
-	local function slice_cp_len(a, b)
-		if b < a then
-			return 0
-		end
-		return valid_utf8 and utf8.len(text, a, b) or (b - a + 1)
-	end
-
-	local function advance_cp(from, count)
-		if valid_utf8 then
-			return utf8.offset(text, count + 1, from) or (text_len + 1)
-		end
-		return math.min(text_len + 1, from + count)
-	end
-
-	local function prev_cp(pos)
-		if valid_utf8 then
-			return utf8.offset(text, -1, pos)
-		end
-		return pos - 1
-	end
 
 	local chunks = {}
 	local cursor = 1
@@ -186,7 +187,7 @@ function markdown.split(text, limit)
 		if budget <= 0 then
 			errors.raise("ValueError", "markdown fence overhead exceeds the provider limit")
 		end
-		local end_byte = advance_cp(cursor, budget)
+		local end_byte = advance_cp(text, valid_utf8, cursor, budget)
 		local prev_byte = cursor > 1 and text:byte(cursor - 1) or nil
 		local line_start = fence ~= nil or cursor == 1 or is_crlf(prev_byte)
 
@@ -197,18 +198,18 @@ function markdown.split(text, limit)
 				end_byte > text_len or is_crlf(term_byte))
 			local last_byte = end_byte > cursor and text:byte(end_byte - 1) or (#prefix > 0 and prefix:byte(#prefix) or nil)
 			suffix = closing_suffix_for(last_byte, next_fence)
-			if prefix_len + slice_cp_len(cursor, end_byte - 1) + values.length(suffix) <= limit then
+			if prefix_len + slice_cp_len(text, valid_utf8, cursor, end_byte - 1) + values.length(suffix) <= limit then
 				break
 			end
-			end_byte = prev_cp(end_byte)
+			end_byte = prev_cp(text, valid_utf8, end_byte)
 			if end_byte == nil or end_byte <= cursor then
 				errors.raise("ValueError", "markdown fence closure exceeds the provider limit")
 			end
 		end
 
 		if end_byte <= text_len then
-			local seg_cp = slice_cp_len(cursor, end_byte - 1)
-			local min_byte = advance_cp(cursor, math.max(1, seg_cp // 2))
+			local seg_cp = slice_cp_len(text, valid_utf8, cursor, end_byte - 1)
+			local min_byte = advance_cp(text, valid_utf8, cursor, math.max(1, seg_cp // 2))
 			local pref = preferred_boundary_byte(text, min_byte, end_byte)
 			if pref ~= nil then
 				local pref_term = pref <= text_len and text:byte(pref) or nil
@@ -216,7 +217,7 @@ function markdown.split(text, limit)
 					pref > text_len or is_crlf(pref_term))
 				local pref_last = pref > cursor and text:byte(pref - 1) or (#prefix > 0 and prefix:byte(#prefix) or nil)
 				local pref_suffix = closing_suffix_for(pref_last, pref_fence)
-				if prefix_len + slice_cp_len(cursor, pref - 1) + values.length(pref_suffix) <= limit then
+				if prefix_len + slice_cp_len(text, valid_utf8, cursor, pref - 1) + values.length(pref_suffix) <= limit then
 					end_byte = pref
 					next_fence = pref_fence
 					suffix = pref_suffix
