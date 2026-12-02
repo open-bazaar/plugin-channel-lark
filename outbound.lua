@@ -47,7 +47,9 @@ function outbound.channel_error(err, phase)
 		if err.http_status == 429 or RATE_LIMIT_CODES[err.provider_code] then
 			return errors.channel("ChannelRateLimitError", msg, { phase = phase, code = code })
 		end
-		if err.provider_code == 0 or (err.http_status ~= nil and err.http_status >= 500) then
+		if err.provider_code == 0
+			or (err.http_status ~= nil and err.http_status >= 500)
+			or (err.provider_code == nil and err.http_status ~= nil and err.http_status >= 200 and err.http_status < 300) then
 			return errors.channel("ChannelError", msg, { phase = phase, retryable = true, code = code })
 		end
 		return errors.channel("ChannelRejectedError", msg, { phase = phase, code = code })

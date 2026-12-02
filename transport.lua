@@ -233,7 +233,7 @@ function Transport:stop()
 end
 
 function Transport:run(startup_deadline_ms)
-	local attempts = 0
+	self.reconnect_attempts = 0
 	while not self.stopping do
 		local first = not self.connected_once
 		local ok, err = pcall(function()
@@ -244,7 +244,6 @@ function Transport:run(startup_deadline_ms)
 			local ws_timeout = first and math.max(1, startup_deadline_ms - bcn.monotonic_ms())
 				or RECONNECT_ENDPOINT_TIMEOUT_MS
 			self:serve(endpoint, ws_timeout)
-			attempts = 0
 			if not self.stopping then
 				error(api.transport_error("websocket", "closed"), 0)
 			end
@@ -261,9 +260,9 @@ function Transport:run(startup_deadline_ms)
 				retry_ms = STARTUP_RETRY_MS
 			end
 		else
-			attempts = attempts + 1
+			self.reconnect_attempts = self.reconnect_attempts + 1
 			local cfg = self:config()
-			if not is_authentication_error(err) and (cfg.reconnect_count < 0 or attempts <= cfg.reconnect_count) then
+			if not is_authentication_error(err) and (cfg.reconnect_count < 0 or self.reconnect_attempts <= cfg.reconnect_count) then
 				local nonce_ms = delay_ms(cfg.reconnect_nonce)
 				local jitter = nonce_ms > 0 and bcn.random_int(nonce_ms + 1) or 0
 				retry_ms = jitter + delay_ms(cfg.reconnect_interval)
@@ -290,6 +289,7 @@ function Transport:serve(endpoint, connect_timeout_ms)
 		error(api.transport_error("websocket", kind), 0)
 	end
 	self.ws = ws
+	self.reconnect_attempts = 0
 	local alive = true
 	bcn.fork(function()
 		self:heartbeat(ws, endpoint, function()
