@@ -1,0 +1,35 @@
+name = "lark"
+version = "0.4.0-rc.1"
+kind = "channel"
+main = "main.lua"
+description = "Lark / Feishu bots as an agent's channel."
+
+[permissions]
+network = [
+  "open.feishu.cn",
+  "*.feishu.cn",
+  "open.larksuite.com",
+  "*.larksuite.com",
+]
+attachments = true
+env = ["app_secret"]
+
+[locales]
+en = "locales/en.json"
+zh-CN = "locales/zh-CN.json"
+
+[options.app_id]
+type = "string"
+required = true
+description = "The App ID of the custom app on the Feishu or Lark open platform."
+
+[options.app_secret]
+type = "string"
+write_only = true
+description = "The App Secret of that custom app; app_secret_env names an environment variable holding it instead."
+
+[options.region]
+type = "string"
+default = "feishu"
+enum = ["feishu", "lark"]
+description = "Where the custom app was created: feishu (open.feishu.cn) or lark (open.larksuite.com)."

@@ -1,0 +1,219 @@
+-- Inbound resource references/materialization and outbound file preflight checks.
+local bcn = require "bcn"
+local files = require "bcn.attachments"
+local errors = require "errors"
+local values = require "values"
+
+local attachments = {}
+
+local MAX_FILENAME_BYTES <const> = 256
+local MAX_IMAGE_BYTES <const> = 10 * 1024 * 1024
+local MAX_FILE_BYTES <const> = 30 * 1024 * 1024
+
+local DOWNLOAD_TYPES = { image = "image", file = "file", audio = "file", media = "file" }
+
+local IMAGE_SUFFIXES = {
+	[".bmp"] = true, [".gif"] = true, [".ico"] = true, [".jpeg"] = true,
+	[".jpg"] = true, [".png"] = true, [".tif"] = true, [".tiff"] = true, [".webp"] = true,
+}
+
+local DOCUMENT_FILE_TYPES = {
+	[".doc"] = "doc", [".docx"] = "doc",
+	[".pdf"] = "pdf",
+	[".ppt"] = "ppt", [".pptx"] = "ppt",
+	[".xls"] = "xls", [".xlsx"] = "xls",
+}
+
+local function path_ext_lower(name)
+	local dot = name:match(".*()%.")
+	if dot and dot > 1 then
+		return name:sub(dot):lower()
+	end
+	return ""
+end
+
+-- inbound maps parsed Lark resources into 0.4 inbound attachment descriptors without
+-- making any network call before the conversation is approved. Missing suffixes and
+-- MIME types are resolved from response headers when materialize downloads the resource.
+function attachments.inbound(provider_message_id, resources)
+	local n = #resources
+	if n == 0 then
+		return values.EMPTY
+	end
+	local out = table.create(n, 0)
+	for i = 1, n do
+		local res = resources[i]
+		if res.file_key == nil then
+			out[i] = {
+				name = res.name,
+				kind = res.resource_type,
+				state = "failed",
+				media_type = res.media_type,
+				error = "missing_resource_key",
+			}
+		else
+			local download_type = DOWNLOAD_TYPES[res.resource_type]
+			if download_type == nil then
+				out[i] = {
+					name = res.name,
+					kind = res.resource_type,
+					state = "failed",
+					media_type = res.media_type,
+					error = "resource_download_unsupported",
+				}
+			else
+				out[i] = {
+					name = res.name,
+					kind = res.resource_type,
+					state = "ready",
+					media_type = res.media_type,
+					ref = {
+						message_id = provider_message_id,
+						file_key = res.file_key,
+						resource_type = download_type,
+						kind = res.resource_type,
+						explicit_name = res.explicit_name,
+					},
+				}
+			end
+		end
+	end
+	return out
+end
+
+local function materialize_inner(api, ref, opts)
+	if not values.map(ref) or not values.str(ref.message_id) or not values.str(ref.file_key) or not values.str(ref.resource_type) then
+		errors.raise("ValueError", "Lark attachment reference is invalid")
+	end
+	return api:download_resource(
+		ref.message_id,
+		ref.file_key,
+		ref.resource_type,
+		opts.attachment_id,
+		ref.explicit_name or "",
+		ref.kind,
+		opts.media_type
+	)
+end
+
+function attachments.materialize(api, ref, opts)
+	local ok, result = pcall(materialize_inner, api, ref, opts)
+	if not ok then
+		return nil, "lark_attachment_failed:" .. errors.class(result)
+	end
+	return result
+end
+
+local function message_type_for_ext(ext)
+	if IMAGE_SUFFIXES[ext] then
+		return "image"
+	end
+	if ext == ".opus" then
+		return "audio"
+	end
+	if ext == ".mp4" then
+		return "media"
+	end
+	return "file"
+end
+
+local function file_type_for_ext(ext)
+	if ext == ".opus" then
+		return "opus"
+	end
+	if ext == ".mp4" then
+		return "mp4"
+	end
+	return DOCUMENT_FILE_TYPES[ext] or "stream"
+end
+
+function attachments.message_type(name)
+	return message_type_for_ext(path_ext_lower(name))
+end
+
+function attachments.file_type(name)
+	return file_type_for_ext(path_ext_lower(name))
+end
+
+function attachments.release_stamps(prepared)
+	if prepared == nil then
+		return
+	end
+	for i = 1, #prepared do
+		local item = prepared[i]
+		if item.stamp ~= nil then
+			local stamp = item.stamp
+			item.stamp = nil
+			pcall(files.release, stamp)
+		end
+	end
+end
+
+local function prepare_outbound_inner(list, prepared)
+	for i = 1, #list do
+		local att = list[i]
+		if #att.name > MAX_FILENAME_BYTES then
+			errors.raise("ValueError", "Lark attachment filename exceeds 256 bytes: " .. att.name)
+		end
+		if att.name:find("[\r\n]") then
+			errors.raise("ValueError", "Lark attachment filename contains a line break: " .. att.name)
+		end
+		local ext = path_ext_lower(att.name)
+		local mtype = message_type_for_ext(ext)
+		local max_size = mtype == "image" and MAX_IMAGE_BYTES or MAX_FILE_BYTES
+		local media_type = att.media_type
+		if not values.str(media_type) or media_type == "" then
+			local guessed = bcn.mime.type(att.name)
+			media_type = guessed ~= "" and guessed or "application/octet-stream"
+		end
+		if media_type:find("[\r\n]") then
+			errors.raise("ValueError", "Lark attachment media type contains a line break: " .. att.name)
+		end
+		local inspected_ok, file = pcall(files.inspect, { path = att.path, max_bytes = max_size })
+		if not inspected_ok then
+			errors.raise("OSError", errors.message(file))
+		end
+		if not file.inside then
+			errors.raise("ValueError", "Lark attachment path leaves the workspace: " .. att.name)
+		end
+		if file.symlink then
+			errors.raise("ValueError", "Lark attachment path must not contain symlinks: " .. att.name)
+		end
+		if not file.regular then
+			errors.raise("ValueError", "Lark attachment must be a regular file: " .. att.name)
+		end
+		if file.too_large then
+			errors.raise("ValueError", "Lark " .. mtype .. " attachment exceeds its size limit: " .. att.name)
+		end
+		local entry = {
+			descriptor = att,
+			media_type = media_type,
+			message_type = mtype,
+			file_type = file_type_for_ext(ext),
+			size_bytes = file.size_bytes,
+			stamp = file.stamp,
+		}
+		prepared[#prepared + 1] = entry
+		if file.size_bytes == 0 then
+			errors.raise("ValueError", "Lark attachment must not be empty: " .. att.name)
+		end
+		if att.size_bytes ~= nil and file.size_bytes ~= att.size_bytes then
+			errors.raise("ValueError", "Lark attachment size changed: " .. att.name)
+		end
+		if att.sha256 ~= nil and file.sha256 ~= att.sha256 then
+			errors.raise("ValueError", "Lark attachment digest mismatch: " .. att.name)
+		end
+	end
+end
+
+function attachments.prepare_outbound(list)
+	local prepared = table.create(#list, 0)
+	local ok, err = pcall(prepare_outbound_inner, list, prepared)
+	if not ok then
+		attachments.release_stamps(prepared)
+		error(err, 0)
+	end
+	return prepared
+end
+
+return attachments
