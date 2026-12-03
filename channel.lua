@@ -1,5 +1,4 @@
 -- Connect a Lark bot over its long connection.
--- Matches 0.3 bazaar_contrib_lark.channel.
 local bcn = require "bcn"
 local api = require "api"
 local approval = require "approval"

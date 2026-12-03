@@ -1,5 +1,4 @@
 -- Prepare outbound Lark payloads and translate provider errors into ChannelErrorDetail.
--- Matches 0.3 bazaar_contrib_lark.outbound.
 local bcn = require "bcn"
 local errors = require "errors"
 

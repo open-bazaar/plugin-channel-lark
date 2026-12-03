@@ -51,11 +51,11 @@ local quit = bcn.quit
 bcn.quit = function()
 	local pending = sends
 	sends = {}
+	local ch = instance
+	instance = nil
 	for _, entry in pairs(pending) do
 		attachments.release_stamps(entry.prepared)
 	end
-	local ch = instance
-	instance = nil
 	if ch ~= nil then
 		ch:stop(5)
 	end

@@ -1,5 +1,4 @@
 -- Call the Lark OpenAPI with the app's tenant_access_token.
--- Matches 0.3 bazaar_contrib_lark.api.
 local bcn = require "bcn"
 local http = require "bcn.http"
 local attachments = require "bcn.attachments"
@@ -111,7 +110,7 @@ function api.new(app_id, app_secret, base_url)
 	return setmetatable({
 		app_id = app_id,
 		app_secret = app_secret,
-		base_url = (base_url:gsub("/+$", "")),
+		base_url = base_url,
 		token = nil,
 		auth_headers = nil,
 		json_auth_headers = nil,
