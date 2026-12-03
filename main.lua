@@ -49,11 +49,15 @@ end
 
 local quit = bcn.quit
 bcn.quit = function()
-	for send_id in pairs(sends) do
-		release_send(send_id)
+	local pending = sends
+	sends = {}
+	for _, entry in pairs(pending) do
+		attachments.release_stamps(entry.prepared)
 	end
-	if instance ~= nil then
-		instance:stop(5)
+	local ch = instance
+	instance = nil
+	if ch ~= nil then
+		ch:stop(5)
 	end
 	quit()
 end
@@ -62,12 +66,12 @@ bcn.start {
 	connect = guard(function(input, options)
 		options = options or values.EMPTY
 		local app_id = options.app_id
-		if not values.str(app_id) or values.is_blank(app_id) then
+		if not values.str(app_id) or bcn.text.is_blank(app_id) then
 			errors.raise("ValueError", "lark app_id is required")
 		end
 		-- app_secret_env is resolved by the node, which hands the value over as app_secret
 		local secret = options.app_secret
-		if not values.str(secret) or values.is_blank(secret) then
+		if not values.str(secret) or bcn.text.is_blank(secret) then
 			errors.raise("ValueError", "lark credential is missing: configure app_secret or app_secret_env")
 		end
 		local region = options.region

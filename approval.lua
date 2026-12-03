@@ -58,7 +58,7 @@ local function build_card(request, token, status)
 				or bcn.locale.t("approval.detail." .. key, { Value = raw })
 		end
 	end
-	local description = values.strip(table.concat(lines, "\n"))
+	local description = bcn.text.trim(table.concat(lines, "\n"))
 	if values.length(description) > 4000 then
 		description = values.prefix(description, 3999) .. "…"
 	end

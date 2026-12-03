@@ -123,11 +123,9 @@ end
 
 function Api:safe_message(value)
 	local msg = values.str(value) and value ~= "" and value or "provider rejected request"
-	if self.app_secret and self.app_secret ~= "" then
-		msg = values.replace(msg, self.app_secret, "<redacted>")
-	end
-	if self.token and self.token ~= "" then
-		msg = values.replace(msg, self.token, "<redacted>")
+	msg = bcn.text.replace(msg, self.app_secret, "<redacted>")
+	if self.token ~= nil then
+		msg = bcn.text.replace(msg, self.token, "<redacted>")
 	end
 	return values.prefix(msg, MAX_ERROR_MESSAGE)
 end
@@ -190,7 +188,7 @@ function Api:refresh_token()
 	self:check_provider_result(body, "tenant_access_token")
 	local token = body.tenant_access_token
 	local expire = body.expire
-	if not values.str(token) or values.is_blank(token) then
+	if not values.str(token) or bcn.text.is_blank(token) then
 		error(api.api_error("tenant_access_token", 200, 0, "provider response is missing tenant_access_token"), 0)
 	end
 	if not values.int(expire) or expire <= 0 then
