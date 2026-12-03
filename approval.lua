@@ -1,5 +1,4 @@
 -- Ask the original sender to approve an action with a Lark schema 2.0 interactive card.
--- Matches 0.3 bazaar_contrib_lark.approval with host-managed localization.
 local bcn = require "bcn"
 local content = require "content"
 local errors = require "errors"

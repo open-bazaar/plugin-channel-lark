@@ -1,5 +1,4 @@
 -- Fence-aware Markdown splitter measuring UTF-8 codepoints.
--- Matches 0.3 bazaar_contrib_lark.markdown without intermediate offset/line tables.
 local bcn = require "bcn"
 local errors = require "errors"
 local values = require "values"

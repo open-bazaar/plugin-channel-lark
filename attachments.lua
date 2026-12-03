@@ -32,7 +32,7 @@ local function path_ext_lower(name)
 	return ""
 end
 
--- inbound maps parsed Lark resources into 0.4 inbound attachment descriptors without
+-- inbound maps parsed Lark resources into inbound attachment descriptors without
 -- making any network call before the conversation is approved. Missing suffixes and
 -- MIME types are resolved from response headers when materialize downloads the resource.
 function attachments.inbound(provider_message_id, resources)

@@ -1,5 +1,4 @@
 -- Read the body, mentions and resources of a Lark message.
--- Matches 0.3 bazaar_contrib_lark.content.
 local bcn = require "bcn"
 local values = require "values"
 
@@ -28,16 +27,7 @@ function content.is_safe_filename(value)
 	if not values.str(value) or value == "" or values.length(value) > 255 then
 		return false
 	end
-	if value:find("[/\\]") then
-		return false
-	end
-	for i = 1, #value do
-		local b = value:byte(i)
-		if b < 32 or b == 127 then
-			return false
-		end
-	end
-	return true
+	return value:find("[/\\\0-\31\127]") == nil
 end
 
 function content.safe_filename(value, fallback)

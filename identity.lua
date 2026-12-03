@@ -1,5 +1,4 @@
 -- Name the Lark bot, its conversations and their messages.
--- Matches 0.3 bazaar_contrib_lark.identity exactly.
 local bcn = require "bcn"
 local errors = require "errors"
 local values = require "values"

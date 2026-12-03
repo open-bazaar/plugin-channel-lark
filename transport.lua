@@ -1,5 +1,4 @@
 -- Hold the Lark long connection: protobuf frames, heartbeats, acknowledgements, reconnection.
--- Matches 0.3 bazaar_contrib_lark.transport.
 local bcn = require "bcn"
 local websocket = require "bcn.websocket"
 local api = require "api"
