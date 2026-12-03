@@ -48,7 +48,7 @@ local function advance_fence_slice(fence, text, from_byte, to_byte, initial_line
 		local ends_crlf = is_crlf(text:byte(line_end))
 		local complete = (not first_line or initial_line_boundary)
 			and (ends_crlf or (last_line and terminal_line_complete))
-		if complete then
+		if complete and line_end - line_start >= 2 then
 			local lead = text:byte(line_start)
 			local maybe_fence = lead <= 32 or lead >= 128
 				or (fence == nil and (lead == 96 or lead == 126))
@@ -110,7 +110,7 @@ function markdown.closing_suffix(text, fence)
 	return closing_suffix_for(n > 0 and text:byte(n) or nil, fence)
 end
 
-local function preferred_boundary_byte(text, valid_utf8, min_byte, end_byte)
+local function preferred_boundary_byte(text, min_byte, end_byte)
 	local last_byte = end_byte - 1
 	for i = 1, 2 do
 		local sep = i == 1 and "\n\n" or "\n"
@@ -128,30 +128,7 @@ local function preferred_boundary_byte(text, valid_utf8, min_byte, end_byte)
 			return last_at
 		end
 	end
-	if valid_utf8 then
-		local pos = end_byte
-		while pos > min_byte do
-			local prev = utf8.offset(text, -1, pos)
-			if prev == nil or prev < min_byte then
-				break
-			end
-			if bcn.text.is_space_at(text, prev) then
-				return pos
-			end
-			pos = prev
-		end
-		return nil
-	end
-	for pos = last_byte, min_byte, -1 do
-		local b = text:byte(pos)
-		if (b < 0x80 or b >= 0xC0) and bcn.text.is_space_at(text, pos) then
-			local w = b < 0x80 and 1 or (b < 0xE0 and 2 or (b < 0xF0 and 3 or 4))
-			if pos + w <= end_byte then
-				return pos + w
-			end
-		end
-	end
-	return nil
+	return bcn.text.last_space_end(text, min_byte, last_byte)
 end
 
 local function slice_cp_len(text, valid_utf8, a, b)
@@ -219,7 +196,7 @@ function markdown.split(text, limit)
 		if end_byte <= text_len then
 			local seg_cp = slice_cp_len(text, valid_utf8, cursor, end_byte - 1)
 			local min_byte = advance_cp(text, valid_utf8, cursor, math.max(1, seg_cp // 2))
-			local pref = preferred_boundary_byte(text, valid_utf8, min_byte, end_byte)
+			local pref = preferred_boundary_byte(text, min_byte, end_byte)
 			if pref ~= nil then
 				local pref_term = pref <= text_len and text:byte(pref) or nil
 				local pref_fence = advance_fence_slice(fence, text, cursor, pref - 1, line_start,
