@@ -389,7 +389,7 @@ function Channel:prepare_send(request)
 			{ phase = "prepare", code = "missing_thread_anchor" })
 	end
 	local batches = values.EMPTY
-	if values.str(request.body) and not values.is_blank(request.body) then
+	if values.str(request.body) and not bcn.text.is_blank(request.body) then
 		local ok_md, split = pcall(markdown.split, request.body, outbound.MAX_MARKDOWN_CODEPOINTS)
 		if not ok_md then
 			errors.raise_channel("ChannelRejectedError", errors.message(split),

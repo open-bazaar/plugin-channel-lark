@@ -100,7 +100,7 @@ local function replace_mentions(text, mentions, bot_open_id, sorted_keys)
 	end
 	if next(mentions, k) == nil then
 		local rep = first.open_id == bot_open_id and "" or ("@" .. first.display_name)
-		return values.replace(text, k, rep)
+		return bcn.text.replace(text, k, rep)
 	end
 	local keys = sorted_keys or sorted_mention_keys(mentions)
 	local rendered = text
@@ -108,7 +108,7 @@ local function replace_mentions(text, mentions, bot_open_id, sorted_keys)
 		local key = keys[i]
 		local mention = mentions[key]
 		local rep = mention.open_id == bot_open_id and "" or ("@" .. mention.display_name)
-		rendered = values.replace(rendered, key, rep)
+		rendered = bcn.text.replace(rendered, key, rep)
 	end
 	return rendered
 end
@@ -355,7 +355,7 @@ function content.project_content(message_type, raw_content, mentions, bot_open_i
 		end
 		return {
 			message_type = "text",
-			body = values.strip(replace_mentions(text, mentions, bot_open_id)),
+			body = bcn.text.trim(replace_mentions(text, mentions, bot_open_id)),
 			resources = values.EMPTY,
 			content_error = content_error,
 		}
@@ -363,7 +363,7 @@ function content.project_content(message_type, raw_content, mentions, bot_open_i
 	if message_type == "post" then
 		local resources = {}
 		local sorted_keys = sorted_mention_keys(mentions)
-		local body = values.strip(render_post(select_post_locale(value), mentions, bot_open_id, resources, sorted_keys))
+		local body = bcn.text.trim(render_post(select_post_locale(value), mentions, bot_open_id, resources, sorted_keys))
 		return {
 			message_type = "post",
 			body = body ~= "" and body or "[lark post]",
