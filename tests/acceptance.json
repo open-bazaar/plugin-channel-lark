@@ -11,6 +11,7 @@
     "attachment-png",
     "attachment-jpeg",
     "topic-reply",
+    "conversation-key",
     "quote-backfill",
     "reconnect"
   ],

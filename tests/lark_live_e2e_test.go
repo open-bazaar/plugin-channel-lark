@@ -302,7 +302,10 @@ func TestLiveLarkE2E(t *testing.T) {
 		v := channeltest.RequireEnv(t, "LARK_TEST_APP_ID", "LARK_TEST_APP_SECRET", "LARK_DRIVER_APP_ID", "LARK_DRIVER_APP_SECRET", "LARK_TEST_CHAT_ID")
 		a := newLarkApp(v[2], v[3])
 		testedID, chatID := v[0], v[4]
-		root := channeltest.Target{ID: "chat:" + chatID}
+		root := channeltest.Target{
+			ID:              "chat:" + chatID,
+			ConversationKey: fmt.Sprintf(`["feishu", %q, "0"]`, chatID),
+		}
 		normalize := func(item map[string]any) channeltest.Message {
 			m := channeltest.Message{ID: fmt.Sprint(item["message_id"]), Text: renderedPost(item), ReplyTo: fmt.Sprint(item["parent_id"]), FromTested: fmt.Sprint(nestedMap(item, "sender")["id"]) == testedID, Receipt: item}
 			kind := fmt.Sprint(item["msg_type"])
@@ -367,7 +370,12 @@ func TestLiveLarkE2E(t *testing.T) {
 			if err != nil {
 				return channeltest.Target{}, err
 			}
-			return channeltest.Target{ID: "thread:" + fmt.Sprint(reply["thread_id"]), ProviderThread: mid}, nil
+			threadID := fmt.Sprint(reply["thread_id"])
+			return channeltest.Target{
+				ID:              "thread:" + threadID,
+				ProviderThread:  mid,
+				ConversationKey: fmt.Sprintf(`["feishu", %q, %q]`, chatID, threadID),
+			}, nil
 		}
 		d.Interrupt = func(ctx context.Context, n *bcnacceptance.RunningBCN) (func(), error) {
 			if runtime.GOOS != "linux" {

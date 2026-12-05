@@ -3,6 +3,7 @@ local bcn = require "bcn"
 local attachments = require "attachments"
 local channel_mod = require "channel"
 local errors = require "errors"
+local identity = require "identity"
 local values = require "values"
 
 local REGION_BASE_URLS = {
@@ -91,6 +92,7 @@ bcn.start {
 	identity = guard(function()
 		return current():get_identity()
 	end),
+	conversation_key = guard(identity.conversation_key),
 	dm_address = guard(function(request)
 		return current():dm_address(request)
 	end),
