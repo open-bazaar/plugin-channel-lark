@@ -148,4 +148,33 @@ function identity.parse_bot_info(payload)
 	return identity.bot(open_id, app_name)
 end
 
+function identity.conversation_key(target, configs)
+	if target.kind ~= "group" or configs == nil then
+		return nil
+	end
+	local region
+	for i = 1, #configs do
+		local cfg <const> = configs[i]
+		if not values.str(cfg.app_id) or cfg.app_id == "" then
+			return nil
+		end
+		local r = cfg.region
+		if values.null(r) or r == "" then
+			r = "feishu"
+		elseif r ~= "feishu" and r ~= "lark" then
+			return nil
+		end
+		if region == nil then
+			region = r
+		elseif region ~= r then
+			return nil
+		end
+	end
+	if region == nil then
+		return nil
+	end
+	local address <const> = identity.parse_provider_thread_id(target.thread_id)
+	return string.format('["%s", %s, %s]', region, bcn.json.encode(address.chat_id), bcn.json.encode(address.thread_id))
+end
+
 return identity
